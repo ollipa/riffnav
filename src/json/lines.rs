@@ -2,6 +2,7 @@
 //! the gap between two hunks.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 use serde::Serialize;
 
@@ -20,14 +21,17 @@ pub struct Lines {
     rev: String,
     /// How many lines the file has.
     total: usize,
+    /// The line to go on from, if there wasn't room for all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<usize>,
     lines: Vec<Line>,
 }
 
 pub fn lines(
     view: &View,
     path: &str,
-    from: usize,
-    to: usize,
+    wanted: RangeInclusive<usize>,
+    max_bytes: Option<usize>,
     syntax: bool,
 ) -> Result<Lines, Failure> {
     let files = view.named(path)?;
@@ -47,15 +51,15 @@ pub fn lines(
         return fail("changed", message);
     }
 
-    let to = to.min(all.len());
-    let wanted = (from - 1).min(to)..to;
+    let to = *wanted.end().min(&all.len());
+    let wanted = (wanted.start() - 1).min(to)..to;
     let colored = syntax && file.raw.len() <= MAX_FILE_BYTES && text.len() <= MAX_FILE_BYTES;
     let classes = match colored && !wanted.is_empty() {
         true => line_classes(path, &all, wanted.clone()),
         false => vec![Vec::new(); wanted.len()],
     };
     let old = OldNumbers::of(file, &rows);
-    let lines = wanted.zip(classes).map(|(at, classes)| {
+    let lines = wanted.clone().zip(classes).map(|(at, classes)| {
         let number = at as u32 + 1;
         let row = old.shown.get(&number);
         Line {
@@ -72,12 +76,27 @@ pub fn lines(
             no_newline: number as usize == all.len() && !text.ends_with('\n'),
         }
     });
+    // At least one goes, however low the limit, or a reader could ask for it for ever.
+    let mut left = max_bytes.unwrap_or(usize::MAX);
+    let mut fit: Vec<Line> = Vec::new();
+    for line in lines {
+        if max_bytes.is_some() {
+            let size = line.size();
+            if size > left && !fit.is_empty() {
+                break;
+            }
+            left = left.saturating_sub(size);
+        }
+        fit.push(line);
+    }
+    let next = wanted.start + fit.len();
     Ok(Lines {
         view: view.shown.clone(),
         path: path.to_string(),
         rev: rev(file),
         total: all.len(),
-        lines: lines.collect(),
+        next: (next < wanted.end).then_some(next + 1),
+        lines: fit,
     })
 }
 

@@ -199,6 +199,10 @@ fn deliver(
                         report(Progress::Nothing);
                         return;
                     }
+                    Ok(Attempt::Failed(e)) => {
+                        report(Progress::Failed(e));
+                        return;
+                    }
                     Ok(Attempt::Gone) => {
                         report(Progress::Gone);
                         return;
@@ -231,10 +235,13 @@ pub enum Attempt {
     Nothing,
     /// No agent runs in the terminal any more.
     Gone,
+    /// `hc` failed while typing, so part of it may be there.
+    Failed(String),
 }
 
 /// Tell the agent in `terminal` about what's unsent in `mailbox`, of `only` those
-/// ids if given, unless now is a bad time for it.
+/// ids if given, unless now is a bad time for it. An error means that couldn't be
+/// told, and that nothing was typed.
 pub fn attempt(
     hc: &OsStr,
     terminal: &str,
@@ -259,7 +266,11 @@ pub fn attempt(
         Claim::Nothing => return Ok(Attempt::Nothing),
         Claim::Busy => return Ok(Attempt::Waiting(SENDING.into())),
     };
-    match send(hc, terminal, &letter.text())? {
+    let sent = match send(hc, terminal, &letter.text()) {
+        Ok(sent) => sent,
+        Err(e) => return Ok(Attempt::Failed(format!("{e:#}"))),
+    };
+    match sent {
         Sent::Blocked => Ok(Attempt::Waiting(BLOCKED_STATUS.into())),
         Sent::Yes => {
             let ids = letter.ids();

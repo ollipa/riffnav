@@ -93,6 +93,13 @@ pub struct Line {
     pub no_newline: bool,
 }
 
+impl Line {
+    /// The bytes it takes in a reply, with the comma after it.
+    pub fn size(&self) -> usize {
+        serde_json::to_vec(self).map_or(0, |json| json.len() + 1)
+    }
+}
+
 /// The other end of a moved or copied line.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,7 +244,7 @@ impl Source<'_> {
             let line = self.line(at);
             let size = match left.1 {
                 usize::MAX => 0,
-                _ => serde_json::to_vec(&line).map_or(0, |json| json.len() + 1),
+                _ => line.size(),
             };
             if size > left.1 && !*first {
                 left.1 = 0;

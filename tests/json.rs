@@ -381,6 +381,21 @@ fn lines_fill_the_gap_between_hunks() {
     // After the last hunk, and past the end of the file.
     assert_eq!(ask(59, 500)["lines"][1]["old"], 60);
     assert_eq!(list(&ask(200, 300)["lines"]).len(), 0);
+
+    // In parts of a few lines, or of one if none would fit, it adds up to the same.
+    for max in ["1", "400"] {
+        let (mut from, mut parts) = (Some(1), Vec::new());
+        while let Some(at) = from {
+            let at = at.to_string();
+            let range = ["lines", "--from", &at, "--to", "60", "--max-bytes", max];
+            let part = repo.json(&[&range[..], &["--", "src/a.rs"]].concat());
+            assert!(list(&part["lines"]).len() < 60);
+            parts.extend(list(&part["lines"]).iter().cloned());
+            from = part["next"].as_u64();
+        }
+        assert_eq!(&parts, list(&whole["lines"]));
+    }
+    assert!(whole["next"].is_null());
 }
 
 #[test]
@@ -843,6 +858,10 @@ fn a_notice_goes_once_and_says_why_it_waits() {
     ];
     let id = repo.json(&add)["comment"]["id"].clone();
 
+    // Before anything is typed, which makes it safe to try again.
+    agent("not json");
+    assert_eq!(notify()["error"]["code"], "not_checked");
+    assert!(!bin.join("sent").exists());
     // An editor, which would take the notice for input.
     agent(r#"{"foreground":{"name":"vim"},"status":null}"#);
     assert_eq!(notify()["result"], "gone");

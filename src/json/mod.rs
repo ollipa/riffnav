@@ -148,11 +148,18 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             view,
             from,
             to,
+            max_bytes,
             no_syntax,
             path,
         } => {
             let view = View::load(view, &config, repo)?;
-            print(lines::lines(&view, &path, from, to, !no_syntax)?)
+            print(lines::lines(
+                &view,
+                &path,
+                from..=to,
+                max_bytes,
+                !no_syntax,
+            )?)
         }
         JsonCmd::Search { view, max, query } => {
             let view = View::load(view, &config, repo)?;

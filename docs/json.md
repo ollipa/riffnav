@@ -55,7 +55,8 @@ A failure exits with 1 and says why:
 | `bad_line` | The file has no such line to comment on |
 | `no_such_comment` | No comment has that id |
 | `not_yours` | `comment edit` of a comment by someone else |
-| `not_sent` | `notify` failed; `message` says why. The comments stay unsent |
+| `not_checked` | `notify` couldn't look at the terminal or the comments, and typed nothing, so it's safe to try again. `message` says why |
+| `not_sent` | `notify` failed while typing, and part of it may be there; `message` says why. The comments stay unsent |
 | `git_failed` | git failed; `message` is what it said |
 | `store_failed` | The mark or comment couldn't be saved |
 | `bad_config` | The user's config file has a mistake in it |
@@ -192,7 +193,8 @@ gap between two hunks.
 ```
 
 The lines are like those of `files`, without `changed`, `pair`, `moved` and `copied`.
-A range past the end is cut short. If `rev` isn't the one you have, the file has
+A range past the end is cut short. `--max-bytes` limits the reply as in `files`, and
+`next` (*optional*) is then the line to go on from as `--from`. If `rev` isn't the one you have, the file has
 changed since.
 
 ## `search`

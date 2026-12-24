@@ -440,6 +440,7 @@ pub fn notify(terminal: &str) -> Result<Notified, Failure> {
             };
             done("waiting", vec![], Some(why))
         }
-        Err(e) => return fail("not_sent", format!("{e:#}")),
+        Ok(Attempt::Failed(e)) => return fail("not_sent", e),
+        Err(e) => return fail("not_checked", format!("{e:#}")),
     })
 }

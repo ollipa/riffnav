@@ -240,6 +240,9 @@ pub enum JsonCmd {
         /// The last line, which is included
         #[arg(long, value_name = "N", value_parser = at_least_one)]
         to: usize,
+        /// Stop before the lines take more than this many bytes of JSON
+        #[arg(long, value_name = "N")]
+        max_bytes: Option<usize>,
         /// Leave out the syntax classes
         #[arg(long)]
         no_syntax: bool,
