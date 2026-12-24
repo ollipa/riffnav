@@ -59,7 +59,8 @@ pub fn detect_scope() -> Option<(String, String)> {
 }
 
 /// Delete scope files not modified within `retention`, and remove repo
-/// directories left empty, except for `keep` (the scope being opened now).
+/// directories left empty, except for `keep` (the scope being opened now) and any
+/// file beside it that differs only in extension, such as its unsent list.
 /// Entirely best-effort: any IO error just leaves that entry in place.
 pub fn sweep(dir: &Path, retention: u64, keep: &Path) {
     let Ok(repos) = std::fs::read_dir(dir) else {
@@ -76,7 +77,7 @@ pub fn sweep(dir: &Path, retention: u64, keep: &Path) {
         let mut remaining = 0;
         for file in files.flatten() {
             let fpath = file.path();
-            if fpath == keep {
+            if fpath.with_extension("") == keep.with_extension("") {
                 remaining += 1;
                 continue;
             }
@@ -246,6 +247,22 @@ mod tests {
             !other.parent().unwrap().exists(),
             "an unrelated empty directory is still swept"
         );
+    }
+
+    #[test]
+    fn sweep_keeps_what_belongs_to_the_scope_being_opened() {
+        let dir = TempDir::new("sweep-beside");
+        let keep = scope_path(&dir, "/repo", "branch");
+        let other = scope_path(&dir, "/repo", "other");
+        let files = [&keep, &other].map(|path| [path.clone(), path.with_extension("unsent")]);
+        for path in files.iter().flatten() {
+            assert!(write_atomic(path, b"{}"));
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH).unwrap();
+        }
+        sweep(&dir, DAY_SECS, &keep);
+        assert!(files[0].iter().all(|path| path.exists()));
+        assert!(!files[1].iter().any(|path| path.exists()));
     }
 
     /// A second holder waits until the first lets go.

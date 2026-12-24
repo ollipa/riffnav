@@ -238,6 +238,7 @@ impl Header {
     fn of(file: &FileDiff) -> Self {
         const SUBMODULE: &str = "160000";
         let mut out = Self::default();
+        let combined = file.raw.starts_with("diff --c");
         let above = file.raw.lines().take_while(|line| !line.starts_with("@@"));
         for line in above {
             if line.starts_with("Binary files ") || line == "GIT binary patch" {
@@ -246,13 +247,20 @@ impl Header {
             }
             for prefix in ["old mode ", "deleted file mode "] {
                 if let Some(mode) = line.strip_prefix(prefix) {
-                    out.old_mode = Some(mode.to_string());
+                    // A merge gives each parent's.
+                    out.old_mode = mode.split(',').next().map(str::to_string);
                 }
             }
             for prefix in ["new mode ", "new file mode "] {
                 if let Some(mode) = line.strip_prefix(prefix) {
                     out.new_mode = Some(mode.to_string());
                 }
+            }
+            if let Some(modes) = line.strip_prefix("mode ").filter(|_| combined)
+                && let (Some(old), Some(new)) = diff::combined_modes(modes)
+            {
+                out.old_mode = Some(old.to_string());
+                out.new_mode = Some(new.to_string());
             }
             if let Some(how) = line.strip_prefix("* Conflict: ") {
                 out.conflict = Some(how.to_string());
@@ -261,6 +269,16 @@ impl Header {
         }
         let modes = [&out.old_mode, &out.new_mode];
         out.submodule |= modes.into_iter().flatten().any(|mode| mode == SUBMODULE);
+        if combined && !out.submodule {
+            // A merge's `index` line has no mode, so only the content tells.
+            let rows = diff::rows(file);
+            let mut code = rows
+                .iter()
+                .filter(|row| !matches!(row.kind, RowKind::HunkHeader { .. }))
+                .peekable();
+            out.submodule =
+                code.peek().is_some() && code.all(|row| row.text.starts_with("Subproject commit "));
+        }
         out
     }
 }
@@ -313,6 +331,14 @@ mod tests {
         let module = "diff --git a/m b/m\nindex 1a..2b 160000\n--- a/m\n+++ b/m\n@@ -1 +1 @@\n\
                       -Subproject commit 1a\n+Subproject commit 2b\n";
         assert!(of(module).submodule);
+        let gone = of("diff --cc x\nindex 1,2..0\ndeleted file mode 100644,100755\n");
+        assert_eq!(gone.old_mode.as_deref(), Some("100644"));
+        let mode = of("diff --cc x\nindex 1,2..3\nmode 100644,100755..100755\n");
+        assert_eq!(mode.old_mode.as_deref(), Some("100644"));
+        assert_eq!(mode.new_mode.as_deref(), Some("100755"));
+        let merged = "diff --cc m\nindex 1a,2b..3c\n--- a/m\n+++ b/m\n@@@ -1,1 -1,1 +1,1 @@@\n\
+                      - Subproject commit 1a\n -Subproject commit 2b\n++Subproject commit 3c\n";
+        assert!(of(merged).submodule);
         let conflict = of("* Unmerged path f\n* Conflict: deleted by us\n");
         assert_eq!(conflict.conflict.as_deref(), Some("deleted by us"));
     }

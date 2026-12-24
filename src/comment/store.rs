@@ -609,6 +609,9 @@ impl CommentStore {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
+        // First, as an entry without its comment is ignored, while a comment without
+        // its entry would never be sent.
+        unsent::write(&path, &self.unsent)?;
         if self.comments.is_empty() {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -628,7 +631,6 @@ impl CommentStore {
                 )));
             }
         }
-        unsent::write(&path, &self.unsent)?;
         self.dirty = false;
         Ok(())
     }
@@ -713,6 +715,17 @@ mod tests {
         assert!(next.unsent().is_empty());
         next.update(|s| s.add(draft("f", 1, "other"))).unwrap();
         assert!(!path.with_extension("unsent").exists());
+    }
+
+    /// Saved again after such a failure, it would be there twice.
+    #[test]
+    fn a_comment_whose_place_on_the_list_cannot_be_saved_is_not_saved_either() {
+        let dir = TempDir::new("unsent-unwritable");
+        let path = dir.join("scope.json");
+        std::fs::create_dir_all(path.with_extension("unsent")).unwrap();
+        let mut store = CommentStore::with_path(path.clone());
+        assert!(store.update(|s| s.add_own(draft("f", 1, "mine"))).is_err());
+        assert!(!path.exists() && store.all().is_empty());
     }
 
     /// An agent has read what it answers, and not necessarily the rest.

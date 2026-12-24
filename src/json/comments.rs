@@ -398,13 +398,22 @@ pub struct Notified {
     ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     why: Option<&'static str>,
+    /// Why it couldn't be saved that the agent was told. Not a failure: the caller
+    /// would try again, and the agent be told twice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsaved: Option<String>,
 }
 
 /// Try once to tell the agent in `terminal` about the unsent comments.
 pub fn notify(terminal: &str) -> Result<Notified, Failure> {
     let store = open()?;
     let mailbox = store.mailbox().expect("checked when it was opened");
-    let done = |result, ids, why| Notified { result, ids, why };
+    let done = |result, ids, why| Notified {
+        result,
+        ids,
+        why,
+        unsaved: None,
+    };
     if store.unsent().is_empty() {
         return Ok(done("nothing", vec![], None));
     }
@@ -417,6 +426,10 @@ pub fn notify(terminal: &str) -> Result<Notified, Failure> {
         });
     Ok(match went {
         Ok(Attempt::Sent(ids)) => done("sent", ids, None),
+        Ok(Attempt::Unsaved(ids, e)) => Notified {
+            unsaved: Some(e),
+            ..done("sent", ids, None)
+        },
         Ok(Attempt::Nothing) => done("nothing", vec![], None),
         Ok(Attempt::Gone) => done("gone", vec![], None),
         Ok(Attempt::Waiting(why)) => {

@@ -153,8 +153,9 @@ file. `--max-rows` and `--max-bytes` limit the whole reply; the bytes counted ar
 those of the lines, so leave some room for the rest. `rows` is always what the file
 has in all. `next` (*optional*) is the row to ask for to go on, and is missing at the
 end of the file. A file the limit left no room for has no hunks and `"next": 0`. A
-reply has at least one row, however low the limit. A hunk cut in two has its own
-ranges in both parts, and `row` is the number of the first line that's there.
+reply has at least one row, however low the limit. A hunk cut in two has the
+ranges of the whole hunk in both parts, so equal ranges tell that they belong
+together, and `row` is the number of the first line that's there.
 
 **Lines.** All but `kind` and `text` are *optional*.
 
@@ -296,7 +297,7 @@ Tells the agent in a herdr terminal about the unsent comments, as `S` does in a 
 
 | Reply | Meaning |
 |-------|---------|
-| `{"result": "sent", "ids": [...]}` | The agent has been told about these |
+| `{"result": "sent", "ids": [...]}` | The agent has been told about these. With `unsaved`, a message, that couldn't be saved: they still count as unsent, and trying again tells the agent twice |
 | `{"result": "waiting", "why": ...}` | Nothing was typed. `why` is `blocked` (the agent has a question open), `draft` (there's unsent text in its prompt) or `sending` (a window or another `notify` is at it) |
 | `{"result": "nothing"}` | Nothing is unsent |
 | `{"result": "gone"}` | No agent runs in that terminal |

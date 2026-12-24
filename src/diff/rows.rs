@@ -316,7 +316,7 @@ pub fn has_changes(file: &FileDiff) -> bool {
 
 /// The two modes to tell of from `100644,100755..100755`: the result's, and the
 /// first parent's to differ from it that had the file, shown as `000000` if not.
-fn combined_modes(modes: &str) -> (Option<&str>, Option<&str>) {
+pub fn combined_modes(modes: &str) -> (Option<&str>, Option<&str>) {
     let Some((parents, result)) = modes.split_once("..") else {
         return (None, None);
     };

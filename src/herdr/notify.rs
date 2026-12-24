@@ -189,6 +189,12 @@ fn deliver(
                         report(Progress::Sent(ids.len()));
                         return;
                     }
+                    Ok(Attempt::Unsaved(_, e)) => {
+                        report(Progress::Failed(format!(
+                            "the agent was told, but that couldn't be saved: {e}"
+                        )));
+                        return;
+                    }
                     Ok(Attempt::Nothing) => {
                         report(Progress::Nothing);
                         return;
@@ -220,6 +226,8 @@ pub enum Attempt {
     Waiting(String),
     /// Told about the comments with these ids.
     Sent(Vec<String>),
+    /// Told about these, but that couldn't be saved, so they still count as unsent.
+    Unsaved(Vec<String>, String),
     Nothing,
     /// No agent runs in the terminal any more.
     Gone,
@@ -255,10 +263,10 @@ pub fn attempt(
         Sent::Blocked => Ok(Attempt::Waiting(BLOCKED_STATUS.into())),
         Sent::Yes => {
             let ids = letter.ids();
-            letter
-                .sent()
-                .context("the agent was told, but that couldn't be saved")?;
-            Ok(Attempt::Sent(ids))
+            Ok(match letter.sent() {
+                Ok(()) => Attempt::Sent(ids),
+                Err(e) => Attempt::Unsaved(ids, e.to_string()),
+            })
         }
     }
 }
@@ -607,6 +615,19 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
         assert_eq!(fake.attempt(), Attempt::Sent(fake.notice.ids.clone()));
         assert_eq!(fake.attempt(), Attempt::Nothing);
         assert_eq!(fake.sent().lines().count(), 2, "one refused and one taken");
+    }
+
+    /// Read as a failure, it would be sent again.
+    #[test]
+    fn a_notice_that_went_but_could_not_be_noted_is_told_apart() {
+        let fake = Fake::new("unsaved", r#""idle""#);
+        let _held = crate::state::lock(&fake.dir.join("comments")).unwrap();
+        let Attempt::Unsaved(ids, why) = fake.attempt() else {
+            panic!("the list can't be saved while the lock is held");
+        };
+        assert_eq!(ids, fake.notice.ids);
+        assert!(why.contains("couldn't lock"), "{why}");
+        assert_eq!(fake.sent().lines().count(), 1);
     }
 
     /// `S` in a window and `riffnav json notify` at the same moment.
