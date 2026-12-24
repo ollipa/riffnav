@@ -196,6 +196,9 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    // Each file has its own part, and a big diff would sit here twice.
+    drop(input.text);
+
     // Layout precedence: CLI -s/-u win, then the config file.
     let side_by_side = if cli.side_by_side {
         true

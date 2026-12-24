@@ -12,6 +12,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use twox_hash::XxHash3_128;
+
 use super::jump::Target;
 use crate::comment::store::{Anchor, Side};
 use crate::diff::{self, FileDiff, Row, change_runs, path};
@@ -158,8 +160,8 @@ struct Line {
     /// Which change it's in, unique across files. Lines of one side sharing a run
     /// are consecutive.
     run: usize,
-    /// Its text without whitespace, interned so comparing lines is comparing ints.
-    key: u32,
+    /// The hash of its text without whitespace.
+    key: u128,
     alnum: usize,
 }
 
@@ -181,19 +183,18 @@ impl Line {
 
 /// Every removed and added line in the diff, in order.
 fn changed_lines(files: &[Vec<Row>]) -> (Vec<Line>, Vec<Line>) {
-    let mut keys: HashMap<String, u32> = HashMap::new();
+    let mut bare = String::new();
     let mut line = |file: usize, row: usize, run: usize| {
         let Row { text, old, new, .. } = &files[file][row];
-        let bare: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let alnum = bare.chars().filter(|c| c.is_alphanumeric()).count();
-        let next = keys.len() as u32;
+        bare.clear();
+        bare.extend(text.chars().filter(|c| !c.is_whitespace()));
         Line {
             file,
             row,
             number: old.or(*new).unwrap_or_default(),
             run,
-            key: *keys.entry(bare).or_insert(next),
-            alnum,
+            key: XxHash3_128::oneshot(bare.as_bytes()),
+            alnum: bare.chars().filter(|c| c.is_alphanumeric()).count(),
         }
     };
 
@@ -222,7 +223,7 @@ struct Block {
 
 /// Every maximal run of matching lines that starts on an anchor, best first.
 fn matches(removed: &[Line], added: &[Line]) -> Vec<Block> {
-    let mut copies: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut copies: HashMap<u128, Vec<usize>> = HashMap::new();
     for (at, line) in added.iter().enumerate() {
         if line.is_anchor() {
             copies.entry(line.key).or_default().push(at);
@@ -234,7 +235,9 @@ fn matches(removed: &[Line], added: &[Line]) -> Vec<Block> {
             .get(from + at)
             .is_some_and(|l| l.run == lines[from].run)
     };
-    let mut seen = HashSet::new();
+    // Where the last block on each diagonal ends: the pairs of lines equally far
+    // apart, which is what a block is made of.
+    let mut ends: HashMap<isize, usize> = HashMap::new();
     let mut blocks = Vec::new();
     for (old, line) in removed.iter().enumerate() {
         let Some(copies) = copies.get(&line.key) else {
@@ -246,7 +249,8 @@ fn matches(removed: &[Line], added: &[Line]) -> Vec<Block> {
         for &new in copies {
             // Lines are walked top down, so a pair already seen sits inside a
             // block found from further up.
-            if !seen.insert((old, new)) {
+            let end = ends.entry(new as isize - old as isize).or_default();
+            if old < *end {
                 continue;
             }
             let len = 1
@@ -257,7 +261,7 @@ fn matches(removed: &[Line], added: &[Line]) -> Vec<Block> {
                             && removed[old + at].key == added[new + at].key
                     })
                     .count();
-            seen.extend((1..len).map(|at| (old + at, new + at)));
+            *end = old + len;
             if len >= MIN_LINES {
                 blocks.push(Block { old, new, len });
             }
