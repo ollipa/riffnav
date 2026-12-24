@@ -6,6 +6,7 @@ use crate::autodiff::{DiffSource, GitDiff};
 use crate::forge::ReviewSync;
 use crate::review::ReviewStore;
 use crate::tree::RowKind;
+use crate::watch::StoreWatch;
 
 impl App {
     /// Arm one-way "viewed" sync to the branch's GitHub PR (the `review_sync_github`
@@ -37,13 +38,20 @@ impl App {
         self.review = ReviewStore::load(retention_days);
         // Carry over marks made before the hash stopped counting context. The
         // diff is at git's default context here, as it was when they were made.
-        for (file, hash) in self.files.iter().zip(&self.file_hashes) {
-            self.review
-                .rekey(crate::review::legacy_file_hash(&file.raw), *hash);
-        }
-        self.review.save();
+        let hashes = self.files.iter().zip(&self.file_hashes);
+        let hashes = hashes.map(|(f, hash)| (crate::review::legacy_file_hash(&f.raw), *hash));
+        self.review.rekey(hashes.collect());
+        self.review_watch = self.review.path().and_then(StoreWatch::new);
         // Resume on the first file still needing review, not the top of the list.
         self.select_first_unviewed();
+    }
+
+    /// Take in marks set outside this window, by `riffnav json viewed` or another
+    /// window on the branch. Also fires after our own, where it changes nothing.
+    pub(super) fn poll_review(&mut self) {
+        if self.review_watch.as_ref().is_some_and(StoreWatch::changed) {
+            self.review.reload();
+        }
     }
 
     /// Move the selection to the first unviewed file. When every file is viewed
@@ -73,7 +81,6 @@ impl App {
         };
         let path = self.files[idx].path().to_string();
         let now_viewed = self.review.toggle(self.file_hashes[idx], &path);
-        self.review.save();
         let progress = format!("{}/{}", self.viewed_count(), self.files.len());
         self.queue_sync(&path, now_viewed);
         self.set_status(if now_viewed {

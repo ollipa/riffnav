@@ -17,9 +17,12 @@ use ratatui::style::{Color, Modifier, Style};
 use two_face::re_exports::syntect::highlighting::{
     self, FontStyle, HighlightIterator, HighlightState, Highlighter,
 };
-use two_face::re_exports::syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use two_face::re_exports::syntect::parsing::{
+    ParseState, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
+};
 use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
+use super::classes::{self, ClassRun};
 use super::tokens::{self, Tokens};
 use crate::diff::{FileDiff, Row, RowKind};
 use crate::theme::DiffTheme;
@@ -60,10 +63,10 @@ fn assets() -> &'static Assets {
 
 /// What parsing a file's rows found, index-aligned with them.
 #[derive(Debug)]
-pub struct Syntax {
+pub struct Syntax<R = Run> {
     /// Colored runs. Empty for a row with no syntax color: not code, too long,
     /// or a file too big or of no known language.
-    pub runs: Vec<Vec<Run>>,
+    pub runs: Vec<Vec<R>>,
     /// What the parser found in each changed row.
     pub tokens: Vec<Tokens>,
 }
@@ -102,38 +105,38 @@ pub struct HunkStart {
     pub new: Option<Seed>,
 }
 
-/// One side of the diff's parser state.
-struct Side<'a> {
-    parser: ParseState,
-    state: HighlightState,
-    highlighter: &'a Highlighter<'a>,
+/// What to make of a parsed line: colors for the terminal, or classes for a
+/// program that has its own.
+trait Paint {
+    /// Where one side has got to.
+    type State;
+    type Run;
+    fn start(&self, stack: ScopeStack) -> Self::State;
+    fn stack(state: &Self::State) -> &ScopeStack;
+    /// The runs of `text`, given `line`, which is `text` with a newline, and the
+    /// scope changes over it.
+    fn line(&self, state: &mut Self::State, text: &str, line: &str, ops: &Ops) -> Vec<Self::Run>;
 }
 
-impl<'a> Side<'a> {
-    fn new(
-        syntax: &SyntaxReference,
-        seed: Option<&Seed>,
-        highlighter: &'a Highlighter<'a>,
-    ) -> Self {
-        let (parser, stack) = match seed {
-            Some(seed) => (seed.parser.clone(), seed.stack.clone()),
-            None => (ParseState::new(syntax), ScopeStack::new()),
-        };
-        Self {
-            parser,
-            state: HighlightState::new(highlighter, stack),
-            highlighter,
-        }
+type Ops = [(usize, ScopeStackOp)];
+
+struct Colors<'a>(Highlighter<'a>);
+
+impl Paint for Colors<'_> {
+    type State = HighlightState;
+    type Run = Run;
+
+    fn start(&self, stack: ScopeStack) -> HighlightState {
+        HighlightState::new(&self.0, stack)
     }
 
-    fn line(&mut self, set: &SyntaxSet, text: &str) -> Option<(Vec<Run>, Tokens)> {
-        // The newline-aware syntaxes need each line terminated to match correctly.
-        let line = format!("{text}\n");
-        let ops = self.parser.parse_line(&line, set).ok()?;
-        let tokens = tokens::parsed(text, &line, self.state.path.clone(), &ops);
-        let regions = HighlightIterator::new(&mut self.state, &ops, &line, self.highlighter);
+    fn stack(state: &HighlightState) -> &ScopeStack {
+        &state.path
+    }
+
+    fn line(&self, state: &mut HighlightState, text: &str, line: &str, ops: &Ops) -> Vec<Run> {
         let mut end = 0;
-        let runs = regions
+        HighlightIterator::new(state, ops, line, &self.0)
             .map(|(style, piece)| {
                 end = (end + piece.len()).min(text.len());
                 Run {
@@ -141,8 +144,58 @@ impl<'a> Side<'a> {
                     style: to_style(style),
                 }
             })
-            .collect();
-        Some((runs, tokens))
+            .collect()
+    }
+}
+
+struct Classes;
+
+impl Paint for Classes {
+    type State = ScopeStack;
+    type Run = ClassRun;
+
+    fn start(&self, stack: ScopeStack) -> ScopeStack {
+        stack
+    }
+
+    fn stack(state: &ScopeStack) -> &ScopeStack {
+        state
+    }
+
+    fn line(&self, state: &mut ScopeStack, text: &str, line: &str, ops: &Ops) -> Vec<ClassRun> {
+        classes::runs(state, text, line, ops)
+    }
+}
+
+/// One side of the diff's parser state.
+struct Side<S> {
+    parser: ParseState,
+    state: S,
+}
+
+impl<S> Side<S> {
+    fn new<P: Paint<State = S>>(paint: &P, syntax: &SyntaxReference, seed: Option<&Seed>) -> Self {
+        let (parser, stack) = match seed {
+            Some(seed) => (seed.parser.clone(), seed.stack.clone()),
+            None => (ParseState::new(syntax), ScopeStack::new()),
+        };
+        Self {
+            parser,
+            state: paint.start(stack),
+        }
+    }
+
+    fn line<P: Paint<State = S>>(
+        &mut self,
+        paint: &P,
+        set: &SyntaxSet,
+        text: &str,
+    ) -> Option<(Vec<P::Run>, Tokens)> {
+        // The newline-aware syntaxes need each line terminated to match correctly.
+        let line = format!("{text}\n");
+        let ops = self.parser.parse_line(&line, set).ok()?;
+        let tokens = tokens::parsed(text, &line, P::stack(&self.state).clone(), &ops);
+        Some((paint.line(&mut self.state, text, &line, &ops), tokens))
     }
 }
 
@@ -154,19 +207,32 @@ pub fn highlight(
     parsing: &Parsing,
     cancelled: &AtomicBool,
 ) -> Syntax {
+    let theme = assets().themes.get(syntax_theme(theme));
+    parse(rows, &Colors(Highlighter::new(theme)), parsing, cancelled)
+}
+
+/// [`highlight`], saying what each stretch of code is rather than how it looks.
+pub fn classify(rows: &[Row], parsing: &Parsing) -> Syntax<ClassRun> {
+    parse(rows, &Classes, parsing, &AtomicBool::new(false))
+}
+
+fn parse<P: Paint>(
+    rows: &[Row],
+    paint: &P,
+    parsing: &Parsing,
+    cancelled: &AtomicBool,
+) -> Syntax<P::Run> {
     let mut out = Syntax {
-        runs: vec![Vec::new(); rows.len()],
+        runs: rows.iter().map(|_| Vec::new()).collect(),
         tokens: vec![Tokens::default(); rows.len()],
     };
     let Some(syntax) = parsing.language else {
         return out;
     };
-    let assets = assets();
-    let set = &assets.syntaxes;
-    let highlighter = Highlighter::new(assets.themes.get(syntax_theme(theme)));
+    let set = &assets().syntaxes;
 
-    let mut old = Side::new(syntax, None, &highlighter);
-    let mut new = Side::new(syntax, None, &highlighter);
+    let mut old = Side::new(paint, syntax, None);
+    let mut new = Side::new(paint, syntax, None);
     let mut hunks = parsing.starts.iter();
     for (at, row) in rows.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
@@ -174,22 +240,22 @@ pub fn highlight(
         }
         if let RowKind::HunkHeader { .. } = row.kind {
             let start = hunks.next();
-            old = Side::new(syntax, start.and_then(|s| s.old.as_ref()), &highlighter);
-            new = Side::new(syntax, start.and_then(|s| s.new.as_ref()), &highlighter);
+            old = Side::new(paint, syntax, start.and_then(|s| s.old.as_ref()));
+            new = Side::new(paint, syntax, start.and_then(|s| s.new.as_ref()));
             continue;
         }
         if row.text.len() > MAX_LINE_BYTES {
             continue;
         }
         let parsed = match row.kind {
-            RowKind::Removed => old.line(set, &row.text),
-            RowKind::Added => new.line(set, &row.text),
+            RowKind::Removed => old.line(paint, set, &row.text),
+            RowKind::Added => new.line(paint, set, &row.text),
             // Context is on both sides, so both parsers have to see it. The two
             // agree unless the change above altered how it parses, and then the
             // post-image is the one that's true of the code now.
             RowKind::Context => {
-                old.line(set, &row.text);
-                new.line(set, &row.text)
+                old.line(paint, set, &row.text);
+                new.line(paint, set, &row.text)
             }
             RowKind::HunkHeader { .. } | RowKind::NoNewline => None,
         };
@@ -210,6 +276,14 @@ pub fn language(file: &FileDiff, rows: &[Row]) -> Option<&'static SyntaxReferenc
         return None;
     }
     find_syntax(&assets().syntaxes, file.path(), rows)
+}
+
+/// The language of a file in full, for one the diff's rows don't place.
+pub fn language_of(path: &str, first: Option<&str>) -> Option<&'static SyntaxReference> {
+    let set = &assets().syntaxes;
+    named(set, path)
+        .or_else(|| set.find_syntax_by_first_line(first?))
+        .filter(|syntax| syntax.name != "Plain Text")
 }
 
 /// Whether the old side's first line could name `file`'s language where its

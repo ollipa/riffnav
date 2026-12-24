@@ -15,7 +15,8 @@
 //! session-only: toggling still works, nothing persists.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use twox_hash::XxHash3_128;
@@ -45,11 +46,14 @@ struct StoreFile {
 /// scope, persisting changes to disk. A `path` of `None` means session-only.
 pub struct ReviewStore {
     path: Option<PathBuf>,
+    /// The directory every scope's marks are under, which is what gets locked.
+    root: PathBuf,
+    /// Seconds a mark is kept.
+    retention: u64,
     repo: String,
     branch: String,
     /// Diff hashes currently marked viewed, with their metadata.
     files: HashMap<u128, Entry>,
-    dirty: bool,
 }
 
 impl ReviewStore {
@@ -58,10 +62,11 @@ impl ReviewStore {
     pub fn disabled() -> Self {
         Self {
             path: None,
+            root: PathBuf::new(),
+            retention: u64::MAX,
             repo: String::new(),
             branch: String::new(),
             files: HashMap::new(),
-            dirty: false,
         }
     }
 
@@ -69,54 +74,109 @@ impl ReviewStore {
     /// files first. Falls back to a session-only store when not in a repo or the
     /// state directory can't be located.
     pub fn load(retention_days: u64) -> Self {
-        let retention = retention_days.saturating_mul(DAY_SECS);
-        let (Some((repo, branch)), Some(dir)) = (state::detect_scope(), state::dir("viewed"))
+        let store = Self::open(retention_days);
+        if let Some(path) = &store.path {
+            // Reap branch files we haven't touched in `retention`, but never the one
+            // we're about to use — opening a branch counts as keeping it alive.
+            state::sweep(&store.root, store.retention, path);
+        }
+        store
+    }
+
+    /// [`Self::load`] without the sweep, for a command that only looks.
+    pub fn open(retention_days: u64) -> Self {
+        let (Some((repo, branch)), Some(root)) = (state::detect_scope(), state::dir("viewed"))
         else {
             return Self::disabled();
         };
-        let path = state::scope_path(&dir, &repo, &branch);
-
-        // Reap branch files we haven't touched in `retention`, but never the one
-        // we're about to use — opening a branch counts as keeping it alive.
-        state::sweep(&dir, retention, &path);
-
-        let mut files = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(stored) = serde_json::from_str::<StoreFile>(&text)
-        {
-            let now = state::now_unix();
-            for (hex, entry) in stored.files {
-                // Drop entries older than retention; skip anything unparseable.
-                if let Ok(hash) = u128::from_str_radix(&hex, 16)
-                    && now.saturating_sub(entry.seen) <= retention
-                {
-                    files.insert(hash, entry);
-                }
-            }
-        }
-
-        Self {
-            path: Some(path),
+        let mut store = Self {
+            path: Some(state::scope_path(&root, &repo, &branch)),
+            root,
+            retention: retention_days.saturating_mul(DAY_SECS),
             repo,
             branch,
-            files,
-            dirty: false,
+            ..Self::disabled()
+        };
+        store.reload();
+        store
+    }
+
+    /// Where this scope persists, for the filesystem watcher. `None` when
+    /// session-only.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Re-read the marks from disk, keeping the ones there are if that fails.
+    pub fn reload(&mut self) {
+        let _ = self.read();
+    }
+
+    /// [`Self::reload`], saying whether the file could be read. A missing file has
+    /// no marks in it, and neither does one that doesn't parse.
+    fn read(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let stored = serde_json::from_str::<StoreFile>(&text).unwrap_or_default();
+        let now = state::now_unix();
+        // Drop entries older than retention; skip anything unparseable.
+        let entries = stored.files.into_iter().filter_map(|(hex, entry)| {
+            let hash = u128::from_str_radix(&hex, 16).ok()?;
+            (now.saturating_sub(entry.seen) <= self.retention).then_some((hash, entry))
+        });
+        self.files = entries.collect();
+        Ok(())
+    }
+
+    /// Change the marks as they are on disk now, not as this store last read them,
+    /// and write the result: another window, or `riffnav json viewed`, may have
+    /// marked files since. Fails without writing if the store can't be locked, read
+    /// or written. A session-only store just applies `f`.
+    fn update(&mut self, f: impl FnOnce(&mut Self)) -> io::Result<()> {
+        if self.path.is_none() {
+            f(self);
+            return Ok(());
         }
+        let Some(_lock) = state::lock(&self.root) else {
+            return Err(io::Error::other(format!(
+                "couldn't lock {}",
+                self.root.join(".lock").display()
+            )));
+        };
+        self.read()?;
+        f(self);
+        self.save()
     }
 
     pub fn is_viewed(&self, hash: u128) -> bool {
         self.files.contains_key(&hash)
     }
 
-    /// Move a mark kept under `legacy` to `hash`, the key it has now.
-    pub fn rekey(&mut self, legacy: u128, hash: u128) {
-        if legacy != hash
-            && !self.files.contains_key(&hash)
-            && let Some(entry) = self.files.remove(&legacy)
-        {
-            self.files.insert(hash, entry);
-            self.dirty = true;
+    /// Move marks kept under a legacy hash to the key they have now, given as
+    /// pairs of the two.
+    pub fn rekey(&mut self, mut hashes: Vec<(u128, u128)>) {
+        let stale = |store: &Self, &(legacy, hash): &(u128, u128)| {
+            legacy != hash && !store.is_viewed(hash) && store.is_viewed(legacy)
+        };
+        hashes.retain(|pair| stale(self, pair));
+        if hashes.is_empty() {
+            return;
         }
+        let _ = self.update(|store| {
+            for pair in hashes {
+                if stale(store, &pair)
+                    && let Some(entry) = store.files.remove(&pair.0)
+                {
+                    store.files.insert(pair.1, entry);
+                }
+            }
+        });
     }
 
     pub fn count_viewed(&self, hashes: &[u128]) -> usize {
@@ -124,40 +184,46 @@ impl ReviewStore {
     }
 
     /// Flip the viewed state of `hash`, returning the new state (`true` = now
-    /// viewed). `path` is recorded for readability/GC when newly marked.
+    /// viewed). A mark that can't be saved still stands in this window.
     pub fn toggle(&mut self, hash: u128, path: &str) -> bool {
-        self.dirty = true;
-        if self.files.remove(&hash).is_some() {
-            false
+        let viewed = !self.is_viewed(hash);
+        if self.set(hash, path, viewed).is_err() {
+            self.apply(hash, path, viewed);
+        }
+        viewed
+    }
+
+    /// Mark `hash` viewed or not, and save it. `path` is recorded for
+    /// readability/GC.
+    pub fn set(&mut self, hash: u128, path: &str, viewed: bool) -> io::Result<()> {
+        self.update(|store| store.apply(hash, path, viewed))
+    }
+
+    fn apply(&mut self, hash: u128, path: &str, viewed: bool) {
+        if viewed {
+            let entry = Entry {
+                path: path.to_string(),
+                seen: state::now_unix(),
+            };
+            self.files.insert(hash, entry);
         } else {
-            self.files.insert(
-                hash,
-                Entry {
-                    path: path.to_string(),
-                    seen: state::now_unix(),
-                },
-            );
-            true
+            self.files.remove(&hash);
         }
     }
 
-    /// Persist pending changes, best-effort. Writing refreshes the file's mtime so
-    /// the active branch survives the next sweep; an emptied scope deletes its
-    /// file rather than leaving a husk behind.
-    pub fn save(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
-        let Some(path) = self.path.clone() else {
-            return;
+    /// Write the marks out. Writing refreshes the file's mtime so the active branch
+    /// survives the next sweep; an emptied scope deletes its file rather than
+    /// leaving a husk behind.
+    fn save(&self) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
         };
-
         if self.files.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            return;
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
         }
-
         let stored = StoreFile {
             repo: self.repo.clone(),
             branch: self.branch.clone(),
@@ -167,10 +233,14 @@ impl ReviewStore {
                 .map(|(h, e)| (format!("{h:032x}"), e.clone()))
                 .collect(),
         };
-        let Ok(json) = serde_json::to_vec_pretty(&stored) else {
-            return;
-        };
-        state::write_atomic(&path, &json);
+        let json = serde_json::to_vec_pretty(&stored)?;
+        if !state::write_atomic(path, &json) {
+            return Err(io::Error::other(format!(
+                "couldn't write {}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -202,11 +272,9 @@ impl ReviewStore {
     /// detection so the save/load IO path is testable in isolation.
     fn with_path(path: PathBuf) -> Self {
         Self {
+            root: path.parent().unwrap().to_path_buf(),
             path: Some(path),
-            repo: "repo".to_string(),
-            branch: "branch".to_string(),
-            files: HashMap::new(),
-            dirty: false,
+            ..Self::disabled()
         }
     }
 }
@@ -256,7 +324,7 @@ mod tests {
     fn old_marks_move_to_the_new_hash() {
         let mut store = ReviewStore::disabled();
         store.toggle(legacy_file_hash(RAW), "f");
-        store.rekey(legacy_file_hash(RAW), file_hash(RAW));
+        store.rekey(vec![(legacy_file_hash(RAW), file_hash(RAW))]);
         assert!(store.is_viewed(file_hash(RAW)));
         assert!(!store.is_viewed(legacy_file_hash(RAW)));
     }
@@ -311,22 +379,31 @@ mod tests {
         let hash = file_hash(RAW);
 
         store.toggle(hash, "f");
-        store.save();
         let text = std::fs::read_to_string(&path).expect("file written");
         let parsed: StoreFile = serde_json::from_str(&text).expect("valid json");
         assert!(parsed.files.contains_key(&format!("{hash:032x}")));
 
         store.toggle(hash, "f");
-        store.save();
         assert!(!path.exists());
     }
 
+    /// Two windows, or a window and `riffnav json viewed`, on one branch.
     #[test]
-    fn save_is_a_noop_without_changes() {
-        let dir = TempDir::new("review-clean");
+    fn a_mark_made_elsewhere_survives_our_next_one() {
+        let dir = TempDir::new("review-shared");
         let path = dir.join("scope.json");
-        let mut store = ReviewStore::with_path(path.clone());
-        store.save(); // nothing dirty
-        assert!(!path.exists());
+        let mut ours = ReviewStore::with_path(path.clone());
+        let mut theirs = ReviewStore::with_path(path);
+        let (a, b) = (file_hash("a"), file_hash("b"));
+
+        theirs.set(a, "a", true).unwrap();
+        assert!(ours.toggle(b, "b"));
+        assert!(ours.is_viewed(a), "read back with our own write");
+        theirs.reload();
+        assert!(theirs.is_viewed(a) && theirs.is_viewed(b));
+
+        theirs.set(a, "a", false).unwrap();
+        ours.reload();
+        assert!(!ours.is_viewed(a) && ours.is_viewed(b));
     }
 }

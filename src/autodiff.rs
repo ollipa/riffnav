@@ -18,11 +18,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 
 use anyhow::{Context, Result};
 
 use crate::diff::path;
 use crate::git;
+use crate::parallel;
 
 /// Pin the `a/`…`b/` path prefixes the parser strips, whatever `diff.mnemonicPrefix` /
 /// `diff.noprefix` say. Otherwise paths keep a stray `i/`/`w/` prefix and `o` opens nothing.
@@ -467,12 +469,16 @@ fn is_untracked(dir: &Path, path: &str) -> bool {
 /// A half git can't produce counts as empty: `git diff HEAD` fails on an unborn
 /// branch, and the three-dot diff fails on unrelated histories.
 pub fn fallback_view(base: Option<&str>) -> Option<(DiffSource, String)> {
-    let uncommitted = load(DiffSource::AllUncommitted, base).unwrap_or_default();
+    let (uncommitted, committed) = thread::scope(|scope| {
+        let committed = scope
+            .spawn(|| base.map(|base| load(DiffSource::VsBase, Some(base)).unwrap_or_default()));
+        let uncommitted = load(DiffSource::AllUncommitted, base).unwrap_or_default();
+        (uncommitted, committed.join().unwrap_or_default())
+    });
     let has_uncommitted = !uncommitted.trim().is_empty();
-    let Some(base) = base else {
+    let Some((base, committed)) = base.zip(committed) else {
         return has_uncommitted.then_some((DiffSource::AllUncommitted, uncommitted));
     };
-    let committed = load(DiffSource::VsBase, Some(base)).unwrap_or_default();
     match (has_uncommitted, !committed.trim().is_empty()) {
         // Only the union view shows both, and it doesn't flip as the reader
         // commits. If its merge-base fails, fall back to the uncommitted half.
@@ -486,6 +492,19 @@ pub fn fallback_view(base: Option<&str>) -> Option<(DiffSource, String)> {
         (false, true) => Some((DiffSource::VsBase, committed)),
         (false, false) => None,
     }
+}
+
+/// Load `git`, the view riffnav picked on its own, or [`fallback_view`] if it
+/// renders nothing. Comes back with the command that made the text, re-made rather
+/// than patched, so it names the view that's shown and re-running it repeats it.
+pub fn load_or_fall_back(git: GitDiff) -> Result<(GitDiff, String)> {
+    let text = git.load()?;
+    if text.trim().is_empty()
+        && let Some((source, found)) = fallback_view(git.base.as_deref())
+    {
+        return Ok((GitDiff::diff(source, git.base, vec![]), found));
+    }
+    Ok((git, text))
 }
 
 /// Pick a source adaptively and load it, for a caller that needs *some* view
@@ -522,13 +541,13 @@ fn untracked_diff(dir: &Path) -> String {
         return String::new();
     };
     // `-z` is NUL-separated and unquoted, so paths with spaces/newlines stay intact.
-    let mut out = String::new();
-    for name in list.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
-        if let Some(diff) = diff_against_devnull(&top, &path::from_bytes(name)) {
-            out.push_str(&diff);
-        }
-    }
-    out
+    let names = list.split(|byte| *byte == 0).filter(|p| !p.is_empty());
+    let names: Vec<String> = names.map(path::from_bytes).collect();
+    // One git a file, which hundreds of files would otherwise wait on in turn.
+    parallel::map(&names, |name| diff_against_devnull(&top, name))
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// `git diff --no-index /dev/null <path>` renders an untracked file as fully

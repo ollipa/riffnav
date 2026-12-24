@@ -109,6 +109,26 @@ impl Matcher {
     }
 }
 
+/// Every match of `query` in `file`: the row it's on, counting rows as
+/// [`crate::diff::rows`] does, and its byte range there.
+pub fn matches(file: &FileDiff, query: &str) -> Vec<(usize, Range<usize>)> {
+    let mut matcher = Matcher::new(query);
+    let (mut walk, mut found, mut out) = (RowWalk::default(), Vec::new(), Vec::new());
+    loop {
+        let index = walk.index;
+        let Some(row) = walk.next(&file.raw) else {
+            return out;
+        };
+        if matches!(
+            row.kind,
+            RowKind::Context | RowKind::Added | RowKind::Removed
+        ) {
+            matcher.find(row.text, &mut found);
+            out.extend(found.drain(..).map(|range| (index, range)));
+        }
+    }
+}
+
 /// Turn byte ranges of `text` into ranges of its characters as shown, the way
 /// `render::layout` expands tabs. An end is carried past any combining marks, so a
 /// match doesn't cut a letter from its accent when it's painted.

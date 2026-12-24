@@ -19,6 +19,8 @@ mod forge;
 mod git;
 mod herdr;
 mod icons;
+mod json;
+mod parallel;
 mod render;
 mod review;
 mod search;
@@ -29,6 +31,7 @@ mod testing;
 mod theme;
 mod tree;
 mod ui;
+mod watch;
 
 use std::io::{ErrorKind, IsTerminal, Read};
 
@@ -71,26 +74,20 @@ fn diff_command(args: cli::DiffArgs, config: &config::Config) -> (GitDiff, bool)
 
 /// Load the diff for `riffnav diff`. A bare `riffnav diff` shows unstaged work,
 /// which is empty on a clean tree even when the branch has commits, so an empty
-/// default steps on to [`autodiff::fallback_view`]. A view the user named is
+/// default steps on to [`autodiff::load_or_fall_back`]'s pick. A view the user named is
 /// left alone, empty or not.
 fn diff_input(args: cli::DiffArgs, config: &config::Config) -> Result<Input> {
     if let Some((old, new)) = args.renamed_flag() {
         anyhow::bail!("{old} was renamed to {new} in riffnav 1.1");
     }
     let (git, defaulted) = diff_command(args, config);
-    let text = git.load()?;
-    if defaulted
-        && text.trim().is_empty()
-        && let Some((source, found)) = autodiff::fallback_view(git.base.as_deref())
-    {
-        // Re-made rather than patched, so the header names the view on screen
-        // and `r` re-runs the command that produced it.
-        let git = GitDiff::diff(source, git.base, vec![]);
-        return Ok(Input {
-            text: found,
-            git: Some(git),
-        });
-    }
+    let (git, text) = match defaulted {
+        true => autodiff::load_or_fall_back(git)?,
+        false => {
+            let text = git.load()?;
+            (git, text)
+        }
+    };
     Ok(Input {
         text,
         git: Some(git),
@@ -149,6 +146,10 @@ fn quiet_on_closed_pipe(result: Result<()>) -> Result<()> {
 
 fn run() -> Result<()> {
     let cli = cli::Cli::parse();
+    // Reads the config itself, to say what's wrong with it in JSON.
+    if let Some(cli::Command::Json(args)) = cli.command {
+        return json::run(args, cli.config.as_deref());
+    }
     let config = config::Config::load(cli.config.as_deref())?;
 
     if matches!(

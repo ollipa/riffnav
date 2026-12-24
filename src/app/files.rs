@@ -1,7 +1,5 @@
 //! The file tree: selection, folders, and the file finder.
 
-use std::collections::HashSet;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 
@@ -93,13 +91,7 @@ impl App {
     /// Diff indices in tree order with nothing folded, so a file inside a collapsed
     /// folder is still reachable; `reveal_file` opens the folder on the way in.
     pub(super) fn tree_order(&self) -> Vec<usize> {
-        tree::flatten(&self.nodes, &HashSet::new())
-            .iter()
-            .filter_map(|row| match row.kind {
-                RowKind::File { diff_index } => Some(diff_index),
-                RowKind::Dir { .. } => None,
-            })
-            .collect()
+        tree::file_order(&self.nodes)
     }
 
     /// Expand/collapse the selected directory and re-flatten the visible rows.

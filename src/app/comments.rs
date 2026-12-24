@@ -2,12 +2,13 @@
 
 use super::prefetch::By;
 use super::{App, Direction};
+use crate::comment::CommentStore;
 use crate::comment::content::{BlobReader, FileBlobs};
 use crate::comment::reanchor::Current;
-use crate::comment::{CommentStore, CommentWatch};
 use crate::diff::FileDiff;
 use crate::render::CommentLayer;
 use crate::session::Session;
+use crate::watch::StoreWatch;
 
 impl App {
     /// Re-read the comment file, discarding what was in memory (every local write
@@ -35,7 +36,7 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "me".to_string());
         self.comments = CommentStore::load(retention_days);
-        self.comment_watch = self.comments.path().and_then(CommentWatch::new);
+        self.comment_watch = self.comments.path().and_then(StoreWatch::new);
         self.publish_session();
         self.follow_code(true);
         self.bump_comments();
@@ -152,11 +153,7 @@ impl App {
     /// agent just wrote appears here. Also fires after our own save, where the
     /// reload is a harmless no-op beyond one re-splice.
     pub(super) fn poll_comments(&mut self) {
-        if !self
-            .comment_watch
-            .as_ref()
-            .is_some_and(CommentWatch::changed)
-        {
+        if !self.comment_watch.as_ref().is_some_and(StoreWatch::changed) {
             return;
         }
         let new = self.reload_comments();

@@ -42,6 +42,8 @@ pub struct Mark {
     /// On a removed row, the added row it matches if the two share a change, which
     /// is what side-by-side sets opposite it.
     pub twin: Option<usize>,
+    /// The block never left its place: only its whitespace changed.
+    pub stayed: bool,
 }
 
 /// One file's moved rows.
@@ -104,7 +106,8 @@ impl MoveIndex {
         let mut targets = vec![BTreeMap::new(); rows.len()];
         for block in &blocks {
             let (old, new) = (&removed[block.old], &added[block.new]);
-            let (to, from) = if stayed(block) {
+            let stays = stayed(block);
+            let (to, from) = if stays {
                 (WHITESPACE_ONLY.to_string(), WHITESPACE_ONLY.to_string())
             } else {
                 hints(old, new, files)
@@ -114,10 +117,12 @@ impl MoveIndex {
                 marks[old.file][old.row] = Some(Mark {
                     hint: (at == 0 && !old_repeats.contains(&block.old)).then(|| to.clone()),
                     twin: (old.run == new.run).then_some(new.row),
+                    stayed: stays,
                 });
                 marks[new.file][new.row] = Some(Mark {
                     hint: (at == 0 && !new_repeats.contains(&block.new)).then(|| from.clone()),
                     twin: None,
+                    stayed: stays,
                 });
                 let (old_end, new_end) = (old.target(Side::Old), new.target(Side::New));
                 targets[old.file].insert(old_end.anchor, new_end);

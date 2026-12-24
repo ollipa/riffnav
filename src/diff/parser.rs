@@ -292,7 +292,7 @@ fn parse_range(s: &str) -> Option<(u32, u32)> {
 
 /// Remove ANSI CSI escape sequences (SGR color codes and friends) from `input`,
 /// borrowing it unchanged when there are none.
-fn strip_ansi(input: &str) -> Cow<'_, str> {
+pub fn strip_ansi(input: &str) -> Cow<'_, str> {
     if !input.contains('\x1b') {
         return Cow::Borrowed(input);
     }

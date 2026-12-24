@@ -29,6 +29,7 @@ mod sources;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -80,6 +81,8 @@ pub struct FileCopies {
     /// Where each copied line's source is, and where each source line in the diff
     /// was copied to.
     jumps: BTreeMap<Anchor, Jump>,
+    /// The file and line each copied line has its source at, by its new line number.
+    sources: BTreeMap<u32, (Arc<str>, u32)>,
 }
 
 impl FileCopies {
@@ -89,6 +92,12 @@ impl FileCopies {
 
     pub fn jump(&self, anchor: Anchor) -> Option<&Jump> {
         self.jumps.get(&anchor)
+    }
+
+    /// Where new line `line` was copied from.
+    pub fn source(&self, line: u32) -> Option<(&str, u32)> {
+        let (path, line) = self.sources.get(&line)?;
+        Some((path, *line))
     }
 
     /// Whether this shows the same as `other`. The jumps aren't drawn, so a file
@@ -101,6 +110,7 @@ impl FileCopies {
 static NO_COPIES: FileCopies = FileCopies {
     notes: BTreeMap::new(),
     jumps: BTreeMap::new(),
+    sources: BTreeMap::new(),
 };
 
 /// Every copied block in a diff.
@@ -216,6 +226,7 @@ fn index_of(blocks: &[Block], runs: &[Run], corpus: &Corpus, files: &[FileDiff])
             format!("copied from {}", place(kept[0].number)),
         );
 
+        let path: Arc<str> = origin.path.as_str().into();
         // A line can be off screen while the block it's in is partly shown.
         let shown = kept.iter().find(|line| line.shown).map(|line| line.number);
         for (added, kept) in added.iter().zip(kept) {
@@ -230,6 +241,8 @@ fn index_of(blocks: &[Block], runs: &[Run], corpus: &Corpus, files: &[FileDiff])
                     place(kept.number)
                 )),
             };
+            let source = (path.clone(), kept.number);
+            index[run.file].sources.insert(added.number, source);
             index[run.file].jumps.insert(new(added.number), jump);
             if let (Some(file), true) = (origin.file, kept.shown) {
                 let back = Jump::Copied(Target {

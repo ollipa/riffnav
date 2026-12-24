@@ -25,6 +25,16 @@ pub fn flatten(nodes: &[Node], collapsed: &HashSet<String>) -> Vec<Row> {
     rows
 }
 
+/// Every file's index, in the order the tree lists them.
+pub fn file_order(nodes: &[Node]) -> Vec<usize> {
+    let rows = flatten(nodes, &HashSet::new()).into_iter();
+    rows.filter_map(|row| match row.kind {
+        RowKind::File { diff_index } => Some(diff_index),
+        RowKind::Dir { .. } => None,
+    })
+    .collect()
+}
+
 /// The set of directory paths to collapse on launch so only folders shallower
 /// than `open_depth` start expanded (root dirs are depth 0). An `open_depth`
 /// larger than the tree leaves everything expanded.

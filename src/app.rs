@@ -29,7 +29,7 @@ use ratatui::widgets::ListState;
 use serde::Deserialize;
 
 use crate::autodiff::GitDiff;
-use crate::comment::{Anchor, CommentStore, CommentWatch, Composer, PendingComment, Side};
+use crate::comment::{Anchor, CommentStore, Composer, PendingComment, Side};
 use crate::config::Config;
 use crate::diff::FileDiff;
 use crate::forge::{Forge, ReviewSync};
@@ -40,6 +40,7 @@ use crate::review::ReviewStore;
 use crate::session::Session;
 use crate::theme::DiffTheme;
 use crate::tree::{self, Node, Row, RowKind};
+use crate::watch::StoreWatch;
 
 use self::cursor::CursorToken;
 use self::files::Finder;
@@ -175,7 +176,9 @@ pub struct App {
     comment_rev: u64,
     /// Watches the comment file so notes written by an agent in another terminal
     /// show up here. `None` when comments don't persist (no repo scope).
-    comment_watch: Option<CommentWatch>,
+    comment_watch: Option<StoreWatch>,
+    /// Notices viewed marks set elsewhere, by `riffnav json viewed` or another window.
+    review_watch: Option<StoreWatch>,
     /// Reads what the files hold now, so comments follow their code. Made on
     /// first use, and kept: a blob's text never changes.
     blobs: Option<crate::comment::content::BlobReader>,
@@ -313,6 +316,7 @@ impl App {
             comments: CommentStore::disabled(),
             comment_rev: 0,
             comment_watch: None,
+            review_watch: None,
             blobs: None,
             comment_author: String::new(),
             comments_on: false,
@@ -445,7 +449,6 @@ impl App {
         report_background_panics();
         self.restore_herdr_zoom();
         self.flush_review_sync(); // let in-flight GitHub marks finish (bounded)
-        self.review.save(); // safety net; toggles already persist eagerly
         if self.comments_on {
             Session::clear(); // don't leave the CLI validating against a dead window
         }
@@ -686,12 +689,13 @@ impl App {
         self.expire_status();
         self.drain_review_sync();
         self.poll_comments();
+        self.poll_review();
         self.drain_delivery();
         Ok(())
     }
 
     /// How long the input wait may block, or `None` to block until a key: work that
-    /// needs servicing without a keypress (status expiry, sync results, comment
+    /// needs servicing without a keypress (status expiry, sync results, store
     /// watching, search, an unsettled view) bounds it.
     fn idle_timeout(&self) -> Option<Duration> {
         let status = self
@@ -703,8 +707,8 @@ impl App {
             .is_some_and(ReviewSync::has_pending);
         // The filesystem watcher can't interrupt a blocking key read, so while
         // it's armed the wait is capped and the channel drained on each wake.
-        let watching_comments = self.comment_watch.is_some();
-        let bound = match (syncing, watching_comments) {
+        let watching = self.comment_watch.is_some() || self.review_watch.is_some();
+        let bound = match (syncing, watching) {
             (true, _) => Some(SYNC_POLL),
             (false, true) => Some(COMMENT_POLL),
             (false, false) => None,

@@ -121,6 +121,11 @@ riffnav comment list --json
 
 `riffnav skill` prints a skill that teaches an agent these commands.
 
+### Diffs as JSON
+
+`riffnav json` writes a diff as JSON, for a program that draws it itself: hunks,
+syntax, moved code and viewed marks. See [`docs/json.md`](docs/json.md).
+
 ## Configuration
 
 riffnav reads `~/.config/riffnav/config.toml` (or `$XDG_CONFIG_HOME`), or a file

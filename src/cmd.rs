@@ -33,8 +33,8 @@ pub fn run(command: Command) -> Result<()> {
     match command {
         Command::Comment(cmd) => comment(cmd),
         Command::Skill { path } => skill(path),
-        // Routed in `main`: these open the TUI rather than running as CLI tools.
-        Command::Diff(_) | Command::Show { .. } => unreachable!(),
+        // Routed in `main`: these open the TUI, or write JSON.
+        Command::Diff(_) | Command::Show { .. } | Command::Json(_) => unreachable!(),
     }
 }
 

@@ -53,6 +53,10 @@ pub enum Command {
         )]
         args: Vec<String>,
     },
+    /// Write a diff as JSON, for a program that draws it itself
+    ///
+    /// The format is described in docs/json.md in riffnav's repository.
+    Json(JsonArgs),
     /// Read and write inline review comments on the current repo and branch.
     #[command(subcommand)]
     Comment(CommentCmd),
@@ -163,6 +167,128 @@ fn restore_escape(mut args: Vec<String>, raw: impl IntoIterator<Item = String>) 
         args.insert(0, "--".to_string());
     }
     args
+}
+
+#[derive(Args, Debug)]
+pub struct JsonArgs {
+    /// Run as if started in this directory
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: JsonCmd,
+}
+
+/// What a `riffnav json` command looks at. With neither a view nor a commit, it's
+/// what `riffnav diff` would show.
+#[derive(Args, Debug)]
+pub struct ViewArgs {
+    /// One of riffnav's views of the branch [default: as `riffnav diff` picks]
+    #[arg(long, value_name = "VIEW")]
+    pub view: Option<DiffSource>,
+    /// A commit instead of a view
+    #[arg(long, value_name = "REV", conflicts_with_all = ["view", "base"])]
+    pub commit: Option<String>,
+    /// Base branch for the views that need one [default: detected]
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JsonCmd {
+    /// The files that changed, without their content
+    Overview {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// Also count the rows of the side-by-side layout
+        #[arg(long)]
+        split: bool,
+        /// Answer just `same` if the reply's `rev` would be this one
+        #[arg(long, value_name = "REV")]
+        if_changed: Option<String>,
+    },
+    /// The hunks and lines of files
+    Files {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// Leave out the syntax classes, which take the most time
+        #[arg(long)]
+        no_syntax: bool,
+        /// Also look for code copied from elsewhere, which can take 2 seconds
+        #[arg(long)]
+        copies: bool,
+        /// Only rows A up to but not including B, of a single file
+        #[arg(long, value_name = "A..B", value_parser = row_range)]
+        rows: Option<std::ops::Range<usize>>,
+        /// Stop after this many rows, over all files
+        #[arg(long, value_name = "N", value_parser = at_least_one)]
+        max_rows: Option<usize>,
+        /// Stop before the lines take more than this many bytes of JSON
+        #[arg(long, value_name = "N")]
+        max_bytes: Option<usize>,
+        /// Paths as the overview names them, after `--`
+        #[arg(last = true, required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Lines of the new side of a file, changed or not
+    Lines {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// The first line, counted from 1
+        #[arg(long, value_name = "N", value_parser = at_least_one)]
+        from: usize,
+        /// The last line, which is included
+        #[arg(long, value_name = "N", value_parser = at_least_one)]
+        to: usize,
+        /// Leave out the syntax classes
+        #[arg(long)]
+        no_syntax: bool,
+        /// The path as the overview names it, after `--`
+        #[arg(last = true, required = true, value_name = "PATH")]
+        path: String,
+    },
+    /// Search the lines of the diff, as `/` does
+    Search {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// Matches to give before stopping
+        #[arg(long, value_name = "N", default_value_t = 1000)]
+        max: usize,
+        /// The text to find, after `--`. Case counts only if it has a capital
+        #[arg(last = true, required = true, value_name = "TEXT")]
+        query: String,
+    },
+    /// Mark a file viewed or not, if its change is still the one seen
+    #[command(group = clap::ArgGroup::new("mark").required(true))]
+    Viewed {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// Mark it viewed
+        #[arg(long, group = "mark")]
+        set: bool,
+        /// Take the mark away
+        #[arg(long, group = "mark")]
+        clear: bool,
+        /// The file's `hash` in the overview
+        #[arg(long, value_name = "HASH")]
+        hash: String,
+        /// The path as the overview names it, after `--`
+        #[arg(last = true, required = true, value_name = "PATH")]
+        path: String,
+    },
+}
+
+fn row_range(text: &str) -> Result<std::ops::Range<usize>, String> {
+    let range = text
+        .split_once("..")
+        .and_then(|(from, to)| Some(from.parse().ok()?..to.parse().ok()?));
+    range
+        .filter(|range| !range.is_empty())
+        .ok_or_else(|| "expected two row numbers such as 0..200".to_string())
+}
+
+fn at_least_one(text: &str) -> Result<usize, String> {
+    let number = text.parse().ok().filter(|n| *n > 0);
+    number.ok_or_else(|| "expected a number from 1 up".to_string())
 }
 
 #[derive(Subcommand, Debug)]

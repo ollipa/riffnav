@@ -267,7 +267,7 @@ pub fn side_by_side(
 /// partner share a row; what's left between partners is zipped together in order,
 /// so a rewrite takes as few rows as it can. Rows only read downwards, so a partner
 /// above one already placed, as lines swapped by a move can be, is zipped instead.
-fn aligned(
+pub(super) fn aligned(
     removed: &[usize],
     added: &[usize],
     partner: &[Option<usize>],

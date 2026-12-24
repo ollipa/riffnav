@@ -1,32 +1,33 @@
-//! Noticing comments written by someone else.
+//! Noticing comments and viewed marks written by someone else.
 //!
 //! An agent leaving notes runs `riffnav comment add` in another terminal, which
-//! writes the same scope file this window reads. A `notify` watcher turns the
-//! write into a redraw, so notes appear without a keypress.
+//! writes the same scope file this window reads, and `riffnav json viewed` does the
+//! same with marks. A `notify` watcher turns the write into a redraw, so they
+//! appear without a keypress.
 //!
 //! The file itself isn't watched: saves go through a temp-file-and-rename (see
 //! [`crate::state::write_atomic`]), which replaces the inode and would silently
 //! break a watch on the file. Nor is its directory: [`crate::state::sweep`] can
 //! prune an empty one, and a watch on a removed directory is dead for good,
-//! without saying so. The whole comments tree's root outlives both.
+//! without saying so. The root of the store's whole tree outlives both.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-pub struct CommentWatch {
+pub struct StoreWatch {
     rx: Receiver<()>,
     /// Kept alive for the lifetime of the watch; dropping it stops watching.
     _watcher: RecommendedWatcher,
 }
 
-impl CommentWatch {
-    /// Watch the comments tree `path` lives in. Returns `None` if the watch can't
-    /// be established — comments still work, they just won't refresh until
+impl StoreWatch {
+    /// Watch the store `path`, a scope file, lives in. Returns `None` if the watch can't
+    /// be established — the store still works, it just won't refresh until
     /// something else redraws.
     pub fn new(path: &Path) -> Option<Self> {
-        // `<comments>/<repo>/<branch>.json`, so two levels up is the tree root.
+        // `<store>/<repo>/<branch>.json`, so two levels up is the tree root.
         // A watch on a missing path fails, so create the root up front.
         let root = path.parent()?.parent()?;
         std::fs::create_dir_all(root).ok()?;
@@ -74,7 +75,7 @@ mod tests {
     /// Wait for the watch to report a change, or give up. Filesystem events are
     /// delivered on the watcher's own thread, so a poll loop is the only way to
     /// wait on one.
-    fn woke(watch: &CommentWatch) -> bool {
+    fn woke(watch: &StoreWatch) -> bool {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if watch.changed() {
@@ -91,7 +92,7 @@ mod tests {
         let root = TempDir::new("watch");
         let path = root.join("repo").join("branch.json");
 
-        let watch = CommentWatch::new(&path).expect("the watch is established");
+        let watch = StoreWatch::new(&path).expect("the watch is established");
         std::thread::sleep(Duration::from_millis(200));
 
         // A `riffnav comment` run in another terminal sweeps the empty scope
