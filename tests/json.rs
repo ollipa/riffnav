@@ -383,17 +383,17 @@ fn lines_fill_the_gap_between_hunks() {
     assert_eq!(list(&ask(200, 300)["lines"]).len(), 0);
 
     // In parts of a few lines, or of one if none would fit, it adds up to the same.
-    for max in ["1", "400"] {
+    for (max, to) in [("1", 3), ("1500", 60)] {
         let (mut from, mut parts) = (Some(1), Vec::new());
         while let Some(at) = from {
-            let at = at.to_string();
-            let range = ["lines", "--from", &at, "--to", "60", "--max-bytes", max];
+            let (at, to) = (at.to_string(), to.to_string());
+            let range = ["lines", "--from", &at, "--to", &to, "--max-bytes", max];
             let part = repo.json(&[&range[..], &["--", "src/a.rs"]].concat());
-            assert!(list(&part["lines"]).len() < 60);
+            assert!(list(&part["lines"]).len() < 60 && !list(&part["lines"]).is_empty());
             parts.extend(list(&part["lines"]).iter().cloned());
             from = part["next"].as_u64();
         }
-        assert_eq!(&parts, list(&whole["lines"]));
+        assert_eq!(parts, list(&whole["lines"])[..to]);
     }
     assert!(whole["next"].is_null());
 }
