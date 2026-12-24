@@ -7,8 +7,8 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use two_face::re_exports::syntect::easy::ScopeRangeIterator;
-use two_face::re_exports::syntect::parsing::{Scope, ScopeStack, ScopeStackOp};
+use crate::syntect::ScopeRangeIterator;
+use crate::syntect::parsing::{Scope, ScopeStack, ScopeStackOp};
 
 /// Byte ranges of one line, in order. Empty for a line that wasn't parsed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

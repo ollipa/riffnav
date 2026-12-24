@@ -28,6 +28,7 @@ mod search;
 mod session;
 mod since;
 mod state;
+mod syntect;
 #[cfg(test)]
 mod testing;
 mod theme;

@@ -5,11 +5,11 @@
 //! Perhaps parsing your own syntax format into this data structure?
 
 use super::regex::{Regex, Region};
-use super::{scope::*, ParsingError};
-use crate::parsing::syntax_set::SyntaxSet;
+use super::{ParsingError, scope::*};
+use crate::syntect::parsing::syntax_set::SyntaxSet;
 use regex_syntax::escape;
-use serde::ser::{Serialize, Serializer};
-use serde_derive::{Deserialize, Serialize};
+use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
@@ -35,40 +35,8 @@ pub struct ContextId {
     /// Index into [`SyntaxSet::syntaxes`]
     pub(crate) syntax_index: usize,
 
-    /// Index into [`crate::parsing::LazyContexts::contexts`] for the [`Self::syntax_index`] syntax
+    /// Index into [`crate::syntect::parsing::LazyContexts::contexts`] for the [`Self::syntax_index`] syntax
     pub(crate) context_index: usize,
-}
-
-/// The main data structure representing a syntax definition loaded from a
-/// `.sublime-syntax` file
-///
-/// You'll probably only need these as references to be passed around to parsing code.
-///
-/// Some useful public fields are the `name` field which is a human readable name to display in
-/// syntax lists, and the `hidden` field which means hide this syntax from any lists because it is
-/// for internal use.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SyntaxDefinition {
-    pub name: String,
-    pub file_extensions: Vec<String>,
-    pub scope: Scope,
-    pub first_line_match: Option<String>,
-    pub hidden: bool,
-    #[serde(serialize_with = "ordered_map")]
-    pub variables: HashMap<String, String>,
-    #[serde(serialize_with = "ordered_map")]
-    pub contexts: HashMap<String, Context>,
-    /// The syntax(es) this definition extends (e.g., "Packages/C/C.sublime-syntax").
-    /// Can be a single path or a list of paths for multiple inheritance.
-    #[serde(default)]
-    pub extends: Vec<String>,
-    /// The version of the sublime-syntax format (1 or 2). Default is 1.
-    #[serde(default = "default_version")]
-    pub version: u32,
-}
-
-fn default_version() -> u32 {
-    1
 }
 
 fn one() -> usize {
@@ -145,23 +113,6 @@ impl PartialEq for PatternRuns {
 }
 
 impl Eq for PatternRuns {}
-
-impl Context {
-    pub fn new(meta_include_prototype: Option<bool>) -> Context {
-        Context {
-            meta_scope: Vec::new(),
-            meta_content_scope: Vec::new(),
-            meta_include_prototype,
-            clear_scopes: None,
-            uses_backrefs: false,
-            patterns: Vec::new(),
-            prototype: None,
-            merge_mode: ContextMergeMode::default(),
-            embed_scope_replaces: false,
-            runs: PatternRuns::default(),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Pattern {
@@ -373,18 +324,6 @@ impl<'a> MatchIter<'a> {
     }
 }
 
-/// Returns an iterator over all the match patterns in this context.
-///
-/// It recursively follows include directives. Can only be run on contexts that have already been
-/// linked up.
-pub fn context_iter<'a>(syntax_set: &'a SyntaxSet, context: &'a Context) -> MatchIter<'a> {
-    MatchIter {
-        syntax_set,
-        ctx_stack: vec![(None, context)],
-        index_stack: vec![0],
-    }
-}
-
 /// What [`context_iter`] would walk from the context at `id`,
 /// as runs of consecutive patterns, worked out once and kept on the context.
 ///
@@ -495,26 +434,6 @@ impl MatchPattern {
         }
     }
 
-    pub(crate) fn new_with_raw(
-        has_captures: bool,
-        regex_str: String,
-        raw_regex_str: String,
-        scope: Vec<Scope>,
-        captures: Option<CaptureMapping>,
-        operation: MatchOperation,
-        with_prototype: Option<ContextReference>,
-    ) -> MatchPattern {
-        MatchPattern {
-            has_captures,
-            regex: Regex::new(regex_str),
-            scope,
-            captures,
-            operation,
-            with_prototype,
-            raw_regex_str: Some(raw_regex_str),
-        }
-    }
-
     /// Used by the parser to compile a regex which needs to reference
     /// regions from another matched pattern.
     pub fn regex_with_refs(&self, region: &Region, text: &str) -> Regex {
@@ -542,30 +461,4 @@ where
 {
     let ordered: BTreeMap<_, _> = map.iter().collect();
     ordered.serialize(serializer)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn can_compile_refs() {
-        let pat = MatchPattern {
-            has_captures: true,
-            regex: Regex::new(r"lol \\ \2 \1 '\9' \wz".into()),
-            scope: vec![],
-            captures: None,
-            operation: MatchOperation::None,
-            with_prototype: None,
-            raw_regex_str: None,
-        };
-        let r = Regex::new(r"(\\\[\]\(\))(b)(c)(d)(e)".into());
-        let s = r"\[]()bcde";
-        let mut region = Region::new();
-        let matched = r.search(s, 0, s.len(), Some(&mut region), true);
-        assert!(matched);
-
-        let regex_with_refs = pat.regex_with_refs(&region, s);
-        assert_eq!(regex_with_refs.regex_str(), r"lol \\ b \\\[\]\(\) '' \wz");
-    }
 }

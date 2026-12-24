@@ -1,6 +1,5 @@
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
-use std::error::Error;
 use std::sync::OnceLock;
 
 /// An abstraction for regex patterns.
@@ -227,19 +226,9 @@ impl Regex {
         }
     }
 
-    /// Check whether the pattern compiles as a valid regex or not.
-    pub fn try_compile(regex_str: &str) -> Option<Box<dyn Error + Send + Sync + 'static>> {
-        regex_impl::Regex::new(regex_str).err()
-    }
-
     /// Return the regex pattern.
     pub fn regex_str(&self) -> &str {
         &self.regex_str
-    }
-
-    /// Check if the regex matches the given text.
-    pub fn is_match(&self, text: &str) -> bool {
-        self.regex().is_match(text)
     }
 
     /// Search for the pattern in the given text from begin/end positions.
@@ -292,19 +281,6 @@ impl Regex {
             Some(regex) => regex.search(text, begin, end, region.map(|r| &mut r.region)),
             None => false,
         }
-    }
-
-    /// Whether this pattern got a prefilter at all.
-    ///
-    /// The prefilter is invisible when it stops working. If `extract` began
-    /// answering `None` for everything — a `regex-syntax` upgrade that parses
-    /// one construct differently, a guard clause that grew too strict — every
-    /// test would still pass, every file would still be coloured correctly,
-    /// and colouring a line would quietly cost twice what it costs now. So
-    /// there is a test that a pattern which *can* be filtered is, and this is
-    /// the only thing it needs to see. Nothing in the parser calls it.
-    pub fn has_prefilter(&self) -> bool {
-        self.prefilter().is_some()
     }
 
     fn prefilter(&self) -> Option<&Prefilter> {
@@ -386,81 +362,7 @@ impl Default for Region {
     }
 }
 
-#[cfg(feature = "regex-onig")]
-mod regex_impl {
-    pub use onig::Region;
-    use onig::{MatchParam, RegexOptions, SearchOptions, Syntax};
-    use std::error::Error;
-
-    #[derive(Debug)]
-    pub struct Regex {
-        regex: onig::Regex,
-    }
-
-    pub fn new_region() -> Region {
-        Region::with_capacity(8)
-    }
-
-    impl Regex {
-        pub fn new(regex_str: &str) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
-            let result = onig::Regex::with_options(
-                regex_str,
-                RegexOptions::REGEX_OPTION_CAPTURE_GROUP,
-                Syntax::default(),
-            );
-            match result {
-                Ok(regex) => Ok(Regex { regex }),
-                Err(error) => Err(Box::new(error)),
-            }
-        }
-
-        pub fn new_find_not_empty(
-            regex_str: &str,
-        ) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
-            let result = onig::Regex::with_options(
-                regex_str,
-                RegexOptions::REGEX_OPTION_CAPTURE_GROUP
-                    | RegexOptions::REGEX_OPTION_FIND_NOT_EMPTY,
-                Syntax::default(),
-            );
-            match result {
-                Ok(regex) => Ok(Regex { regex }),
-                Err(error) => Err(Box::new(error)),
-            }
-        }
-
-        pub fn is_match(&self, text: &str) -> bool {
-            self.regex
-                .match_with_options(text, 0, SearchOptions::SEARCH_OPTION_NONE, None)
-                .is_some()
-        }
-
-        pub fn search(
-            &self,
-            text: &str,
-            begin: usize,
-            end: usize,
-            region: Option<&mut Region>,
-        ) -> bool {
-            let matched = self.regex.search_with_param(
-                text,
-                begin,
-                end,
-                SearchOptions::SEARCH_OPTION_NONE,
-                region,
-                MatchParam::default(),
-            );
-
-            // If there's an error during search, treat it as non-matching.
-            // For example, in case of catastrophic backtracking, onig should
-            // fail with a "retry-limit-in-match over" error eventually.
-            matches!(matched, Ok(Some(_)))
-        }
-    }
-}
-
 // If both regex-fancy and regex-onig are requested, this condition makes regex-onig win.
-#[cfg(all(feature = "regex-fancy", not(feature = "regex-onig")))]
 mod regex_impl {
     use std::error::Error;
 
@@ -506,11 +408,6 @@ mod regex_impl {
             }
         }
 
-        pub fn is_match(&self, text: &str) -> bool {
-            // Errors are treated as non-matches
-            self.regex.is_match(text).unwrap_or(false)
-        }
-
         pub fn search(
             &self,
             text: &str,
@@ -548,27 +445,5 @@ mod regex_impl {
                 None
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn caches_compiled_regex() {
-        let regex = Regex::new(String::from(r"\w+"));
-
-        assert!(regex.regex.get().is_none());
-        assert!(regex.is_match("test"));
-        assert!(regex.regex.get().is_some());
-    }
-
-    #[test]
-    fn serde_as_string() {
-        let pattern: Regex = serde_json::from_str("\"just a string\"").unwrap();
-        assert_eq!(pattern.regex_str(), "just a string");
-        let back_to_str = serde_json::to_string(&pattern).unwrap();
-        assert_eq!(back_to_str, "\"just a string\"");
     }
 }

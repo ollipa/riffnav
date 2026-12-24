@@ -3,8 +3,8 @@
 
 use std::sync::OnceLock;
 
-use two_face::re_exports::syntect::easy::ScopeRangeIterator;
-use two_face::re_exports::syntect::parsing::{Scope, ScopeStack, ScopeStackOp};
+use crate::syntect::ScopeRangeIterator;
+use crate::syntect::parsing::{Scope, ScopeStack, ScopeStackOp};
 
 /// A stretch of a line's text of one class, as byte offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

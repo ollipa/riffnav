@@ -2,7 +2,7 @@
 // released under the MIT license by @defuz
 use super::selector::*;
 use super::style::*;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// A theme parsed from a `.tmTheme` file.
 ///

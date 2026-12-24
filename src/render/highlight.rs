@@ -13,18 +13,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use crate::syntect::highlighting::{
+    self, FontStyle, HighlightIterator, HighlightState, Highlighter, Theme,
+};
+use crate::syntect::parsing::{ParseState, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet};
 use ratatui::style::{Color, Modifier, Style};
-use two_face::re_exports::syntect::highlighting::{
-    self, FontStyle, HighlightIterator, HighlightState, Highlighter,
-};
-use two_face::re_exports::syntect::parsing::{
-    ParseState, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
-};
-use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
 use super::classes::{self, ClassRun};
 use super::tokens::{self, Tokens};
 use crate::diff::{FileDiff, Row, RowKind};
+use crate::syntect::Themes;
 use crate::theme::DiffTheme;
 
 /// Lines longer than this skip highlighting. A minified bundle is one enormous
@@ -44,7 +42,7 @@ pub struct Run {
 
 struct Assets {
     syntaxes: SyntaxSet,
-    themes: EmbeddedLazyThemeSet,
+    themes: Themes,
 }
 
 /// Start decoding the bundled syntaxes, so it's done by the time they're wanted.
@@ -56,8 +54,8 @@ pub fn warm_up() {
 fn assets() -> &'static Assets {
     static ASSETS: OnceLock<Assets> = OnceLock::new();
     ASSETS.get_or_init(|| Assets {
-        syntaxes: two_face::syntax::extra_newlines(),
-        themes: two_face::theme::extra(),
+        syntaxes: crate::syntect::syntaxes(),
+        themes: crate::syntect::themes(),
     })
 }
 
@@ -213,10 +211,10 @@ fn parse_line(
     set: &SyntaxSet,
 ) -> Option<Vec<(usize, ScopeStackOp)>> {
     let Some(cut) = prose_cut(line).filter(|_| markdown) else {
-        return parser.parse_line(line, set).ok();
+        return Some(parser.parse_line(line, set).ok()?.ops);
     };
-    let mut ops = parser.parse_line(&line[..cut], set).ok()?;
-    let rest = parser.parse_line(&line[cut..], set).ok()?;
+    let mut ops = parser.parse_line(&line[..cut], set).ok()?.ops;
+    let rest = parser.parse_line(&line[cut..], set).ok()?.ops;
     ops.extend(rest.into_iter().map(|(at, op)| (cut + at, op)));
     Some(ops)
 }
@@ -253,8 +251,8 @@ pub fn highlight(
     parsing: &Parsing,
     cancelled: &AtomicBool,
 ) -> Syntax {
-    let theme = assets().themes.get(syntax_theme(theme));
-    parse(rows, &Colors(Highlighter::new(theme)), parsing, cancelled)
+    let theme = Highlighter::new(syntax_theme(theme));
+    parse(rows, &Colors(theme), parsing, cancelled)
 }
 
 /// [`highlight`], saying what each stretch of code is rather than how it looks.
@@ -402,10 +400,11 @@ pub fn seeds(
     out
 }
 
-fn syntax_theme(theme: DiffTheme) -> EmbeddedThemeName {
+fn syntax_theme(theme: DiffTheme) -> &'static Theme {
+    let themes = &assets().themes;
     match theme {
-        DiffTheme::GitHubLight => EmbeddedThemeName::Github,
-        DiffTheme::GitHubDark => EmbeddedThemeName::OneHalfDark,
+        DiffTheme::GitHubLight => &themes.github,
+        DiffTheme::GitHubDark => &themes.one_half_dark,
     }
 }
 
@@ -564,7 +563,7 @@ mod tests {
         ] {
             assert_eq!(prose_cut(&line), cut, "{line}");
             let set = &assets().syntaxes;
-            let syntax = set.find_syntax_by_name("Markdown").unwrap();
+            let syntax = set.find_syntax_by_extension("md").unwrap();
             let state = || ParseState::new(syntax);
             let whole = parse_line(&mut state(), false, &line, set);
             let scopes = |ops: Option<Vec<(usize, ScopeStackOp)>>| {
@@ -580,7 +579,7 @@ mod tests {
     fn both_syntax_themes_are_bundled() {
         // `get` panics on a missing theme, so reaching the assert is the test.
         for theme in [DiffTheme::GitHubDark, DiffTheme::GitHubLight] {
-            assert!(!assets().themes.get(syntax_theme(theme)).scopes.is_empty());
+            assert!(!syntax_theme(theme).scopes.is_empty());
         }
     }
 }

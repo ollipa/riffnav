@@ -149,7 +149,8 @@ that clears; the header shows what is unsent or queued.
 
 ## License
 
-MIT
+MIT. `src/syntect` is a copy of parts of [syntect](https://github.com/trishume/syntect),
+also MIT, and has the [licenses of the syntaxes and themes](src/syntect/assets/licenses.md).
 
 [diffnav]: https://github.com/dlvhdr/diffnav
 [nerdfonts]: https://www.nerdfonts.com/

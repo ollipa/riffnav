@@ -1,6 +1,6 @@
 // Code based on [https://github.com/defuz/sublimate/blob/master/src/core/syntax/scope.rs](https://github.com/defuz/sublimate/blob/master/src/core/syntax/scope.rs)
 // released under the MIT license by @defuz
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::{fmt, ops};
 
 /// Foreground and background colors, with font style
@@ -96,54 +96,6 @@ impl FontStyle {
         self.bits
     }
 
-    /// Convert from underlying bit representation, unless that
-    /// representation contains bits that do not correspond to a flag.
-    pub const fn from_bits(bits: u8) -> Option<Self> {
-        if (bits & !Self::all().bits()) == 0 {
-            Some(Self { bits })
-        } else {
-            None
-        }
-    }
-
-    /// Convert from underlying bit representation, dropping any bits
-    /// that do not correspond to flags.
-    pub const fn from_bits_truncate(bits: u8) -> Self {
-        let bits = bits & Self::all().bits;
-        Self { bits }
-    }
-
-    /// Convert from underlying bit representation, preserving all
-    /// bits (even those not corresponding to a defined flag).
-    ///
-    /// # Safety
-    ///
-    /// The caller of the `bitflags!` macro can chose to allow or
-    /// disallow extra bits for their bitflags type.
-    ///
-    /// The caller of `from_bits_unchecked()` has to ensure that
-    /// all bits correspond to a defined flag or that extra bits
-    /// are valid for this bitflags type.
-    pub const unsafe fn from_bits_unchecked(bits: u8) -> Self {
-        Self { bits }
-    }
-
-    /// Returns `true` if no flags are currently stored.
-    pub const fn is_empty(&self) -> bool {
-        self.bits() == Self::empty().bits()
-    }
-
-    /// Returns `true` if all flags are currently set.
-    pub const fn is_all(&self) -> bool {
-        self.bits() == Self::all().bits()
-    }
-
-    /// Returns `true` if there are flags common to both `self` and `other`.
-    pub const fn intersects(&self, other: Self) -> bool {
-        let bits = self.bits & other.bits;
-        !(Self { bits }).is_empty()
-    }
-
     /// Returns `true` if all of the flags in `other` are contained within `self`.
     pub const fn contains(&self, other: Self) -> bool {
         (self.bits & other.bits) == other.bits
@@ -152,112 +104,6 @@ impl FontStyle {
     /// Inserts the specified flags in-place.
     pub fn insert(&mut self, other: Self) {
         self.bits |= other.bits;
-    }
-
-    /// Removes the specified flags in-place.
-    pub fn remove(&mut self, other: Self) {
-        self.bits &= !other.bits;
-    }
-
-    /// Toggles the specified flags in-place.
-    pub fn toggle(&mut self, other: Self) {
-        self.bits ^= other.bits;
-    }
-
-    /// Inserts or removes the specified flags depending on the passed value.
-    pub fn set(&mut self, other: Self, value: bool) {
-        if value {
-            self.insert(other);
-        } else {
-            self.remove(other);
-        }
-    }
-
-    /// Returns the intersection between the flags in `self` and
-    /// `other`.
-    ///
-    /// Specifically, the returned set contains only the flags which are
-    /// present in *both* `self` *and* `other`.
-    ///
-    /// This is equivalent to using the `&` operator (e.g.
-    /// [`ops::BitAnd`]), as in `flags & other`.
-    ///
-    /// [`ops::BitAnd`]: https://doc.rust-lang.org/std/ops/trait.BitAnd.html
-    #[must_use]
-    pub const fn intersection(self, other: Self) -> Self {
-        let bits = self.bits & other.bits;
-        Self { bits }
-    }
-
-    /// Returns the union of between the flags in `self` and `other`.
-    ///
-    /// Specifically, the returned set contains all flags which are
-    /// present in *either* `self` *or* `other`, including any which are
-    /// present in both (see [`Self::symmetric_difference`] if that
-    /// is undesirable).
-    ///
-    /// This is equivalent to using the `|` operator (e.g.
-    /// [`ops::BitOr`]), as in `flags | other`.
-    ///
-    /// [`ops::BitOr`]: https://doc.rust-lang.org/std/ops/trait.BitOr.html
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        let bits = self.bits | other.bits;
-        Self { bits }
-    }
-
-    /// Returns the difference between the flags in `self` and `other`.
-    ///
-    /// Specifically, the returned set contains all flags present in
-    /// `self`, except for the ones present in `other`.
-    ///
-    /// It is also conceptually equivalent to the "bit-clear" operation:
-    /// `flags & !other` (and this syntax is also supported).
-    ///
-    /// This is equivalent to using the `-` operator (e.g.
-    /// [`ops::Sub`]), as in `flags - other`.
-    ///
-    /// [`ops::Sub`]: https://doc.rust-lang.org/std/ops/trait.Sub.html
-    pub const fn difference(self, other: Self) -> Self {
-        let bits = self.bits & !other.bits;
-        Self { bits }
-    }
-
-    /// Returns the [symmetric difference][sym-diff] between the flags
-    /// in `self` and `other`.
-    ///
-    /// Specifically, the returned set contains the flags present which
-    /// are present in `self` or `other`, but that are not present in
-    /// both. Equivalently, it contains the flags present in *exactly
-    /// one* of the sets `self` and `other`.
-    ///
-    /// This is equivalent to using the `^` operator (e.g.
-    /// [`ops::BitXor`]), as in `flags ^ other`.
-    ///
-    /// [sym-diff]: https://en.wikipedia.org/wiki/Symmetric_difference
-    /// [`ops::BitXor`]: https://doc.rust-lang.org/std/ops/trait.BitXor.html
-    #[must_use]
-    pub const fn symmetric_difference(self, other: Self) -> Self {
-        let bits = self.bits ^ other.bits;
-        Self { bits }
-    }
-
-    /// Returns the complement of this set of flags.
-    ///
-    /// Specifically, the returned set contains all the flags which are
-    /// not set in `self`, but which are allowed for this type.
-    ///
-    /// Alternatively, it can be thought of as the set difference
-    /// between [`Self::all()`] and `self` (e.g. `Self::all() - self`)
-    ///
-    /// This is equivalent to using the `!` operator (e.g.
-    /// [`ops::Not`]), as in `!flags`.
-    ///
-    /// [`Self::all()`]: Self::all
-    /// [`ops::Not`]: https://doc.rust-lang.org/std/ops/trait.Not.html
-    #[must_use]
-    pub const fn complement(self) -> Self {
-        Self::from_bits_truncate(!self.bits)
     }
 }
 
@@ -426,36 +272,12 @@ impl Color {
     };
 }
 
-impl Style {
-    /// Applies a change to this style, yielding a new changed style
-    pub fn apply(&self, modifier: StyleModifier) -> Style {
-        Style {
-            foreground: modifier.foreground.unwrap_or(self.foreground),
-            background: modifier.background.unwrap_or(self.background),
-            font_style: modifier.font_style.unwrap_or(self.font_style),
-        }
-    }
-}
-
 impl Default for Style {
     fn default() -> Style {
         Style {
             foreground: Color::BLACK,
             background: Color::WHITE,
             font_style: FontStyle::empty(),
-        }
-    }
-}
-
-impl StyleModifier {
-    /// Applies the other modifier to this one, creating a new modifier.
-    ///
-    /// Values in `other` are preferred.
-    pub fn apply(&self, other: StyleModifier) -> StyleModifier {
-        StyleModifier {
-            foreground: other.foreground.or(self.foreground),
-            background: other.background.or(self.background),
-            font_style: other.font_style.or(self.font_style),
         }
     }
 }

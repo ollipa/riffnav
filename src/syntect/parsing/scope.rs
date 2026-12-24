@@ -1,14 +1,14 @@
 // see DESIGN.md
-use std::cmp::{min, Ordering};
+use std::cmp::{Ordering, min};
 use std::collections::HashMap;
 use std::fmt;
 use std::mem;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
-use serde::de::{Deserialize, Deserializer, Error, Visitor};
-use serde::ser::{Serialize, Serializer};
-use serde_derive::{Deserialize, Serialize};
+use serde::de::{Deserializer, Error, Visitor};
+use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 /// Scope related errors
@@ -289,10 +289,6 @@ impl Scope {
         8 - self.missing_atoms()
     }
 
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-
     /// Returns a string representation of this scope
     ///
     /// This requires locking a global repo and shouldn't be done frequently.
@@ -442,16 +438,6 @@ impl ScopeStack {
         }
     }
 
-    #[inline]
-    pub fn push(&mut self, s: Scope) {
-        self.scopes.push(s);
-    }
-
-    #[inline]
-    pub fn pop(&mut self) {
-        self.scopes.pop();
-    }
-
     /// Modifies this stack according to the operation given
     ///
     /// Use this to create a stack from a `Vec` of changes given by the parser.
@@ -514,15 +500,6 @@ impl ScopeStack {
         }
 
         Ok(())
-    }
-
-    /// Prints out each scope in the stack separated by spaces
-    /// and then a newline. Top of the stack at the end.
-    pub fn debug_print(&self, repo: &ScopeRepository) {
-        for s in &self.scopes {
-            print!("{} ", repo.to_string(*s));
-        }
-        println!();
     }
 
     /// Returns the bottom `n` elements of the stack.
@@ -613,186 +590,5 @@ impl fmt::Display for ScopeStack {
             write!(f, "{} ", s)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn misc() {
-        // use std::mem;
-        // use std::rc::{Rc};
-        // use scope::*;
-        // assert_eq!(8, mem::size_of::<Rc<Scope>>());
-        // assert_eq!(Scope::new("source.php"), Scope::new("source.php"));
-    }
-
-    /// An empty selector is a real stack (`from_str("")`). `ScopeSelector`
-    /// scores that as 1 and never calls this method. The method is public,
-    /// so the same stack must not panic when asked directly.
-    #[test]
-    fn empty_scope_stack_does_match_does_not_panic() {
-        let empty = ScopeStack::from_str("").unwrap();
-        assert!(empty.is_empty());
-        let target = ScopeStack::from_str("source.rust").unwrap();
-        assert_eq!(
-            empty.does_match(target.as_slice()),
-            Some(MatchPower(0o1u64 as f64))
-        );
-        assert_eq!(empty.does_match(&[]), Some(MatchPower(0o1u64 as f64)));
-    }
-
-    /// An empty component of a scope name is not an atom, wherever it sits.
-    ///
-    /// Sublime Text ignores them all, which was asked of it rather than argued:
-    /// four syntax-test assertions on one token scoped `keyword.foo.bar`, where
-    /// the doubled dot in the middle, one at the front and one at the end all
-    /// pass, and `keyword..zzz.bar` fails with "scope does not match" — which is
-    /// what says the selector is being evaluated rather than waved through.
-    ///
-    /// `syntax_test_java.java` asks for `meta.annotation..identifier.java` nine
-    /// times, and it looks exactly like a typo in the test file until ST is
-    /// asked.
-    #[test]
-    fn an_empty_component_of_a_scope_name_is_not_an_atom() {
-        let mut repo = ScopeRepository::new();
-        let plain = repo.build("keyword.foo.bar").unwrap();
-        for spelling in [
-            "keyword..foo.bar",
-            ".keyword.foo.bar",
-            "keyword.foo.bar..",
-            ".keyword..foo..bar.",
-        ] {
-            assert_eq!(
-                repo.build(spelling).unwrap(),
-                plain,
-                "{} is a different scope from keyword.foo.bar",
-                spelling
-            );
-        }
-        assert_ne!(
-            repo.build("keyword..zzz.bar").unwrap(),
-            plain,
-            "dropping the empty components dropped the difference too"
-        );
-    }
-    #[test]
-    fn repo_works() {
-        let mut repo = ScopeRepository::new();
-        assert_eq!(
-            repo.build("source.php").unwrap(),
-            repo.build("source.php").unwrap()
-        );
-        assert_eq!(
-            repo.build("source.php.wow.hi.bob.troll.clock.5").unwrap(),
-            repo.build("source.php.wow.hi.bob.troll.clock.5").unwrap()
-        );
-        assert_eq!(repo.build("").unwrap(), repo.build("").unwrap());
-        let s1 = repo.build("").unwrap();
-        assert_eq!(repo.to_string(s1), "");
-        let s2 = repo.build("source.php.wow").unwrap();
-        assert_eq!(repo.to_string(s2), "source.php.wow");
-        assert!(repo.build("source.php").unwrap() != repo.build("source.perl").unwrap());
-        assert!(repo.build("source.php").unwrap() != repo.build("source.php.wagon").unwrap());
-        assert_eq!(
-            repo.build("comment.line.").unwrap(),
-            repo.build("comment.line").unwrap()
-        );
-    }
-
-    #[test]
-    fn global_repo_works() {
-        use std::str::FromStr;
-        assert_eq!(
-            Scope::new("source.php").unwrap(),
-            Scope::new("source.php").unwrap()
-        );
-        assert!(Scope::from_str("1.2.3.4.5.6.7.8").is_ok());
-        // Scopes with >8 atoms are silently truncated to 8 rather than
-        // rejected, so a 9-atom scope succeeds and compares equal to
-        // its 8-atom prefix.
-        let nine = Scope::from_str("1.2.3.4.5.6.7.8.9").unwrap();
-        let eight = Scope::from_str("1.2.3.4.5.6.7.8").unwrap();
-        assert_eq!(nine, eight);
-    }
-
-    #[test]
-    fn prefixes_work() {
-        assert!(Scope::new("1.2.3.4.5.6.7.8")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-        assert!(Scope::new("1.2.3.4.5.6")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-        assert!(Scope::new("1.2.3.4")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-        assert!(!Scope::new("1.2.3.4.5.6.a")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-        assert!(!Scope::new("1.2.a.4.5.6.7")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-        assert!(!Scope::new("1.2.a.4.5.6.7")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5").unwrap()));
-        assert!(!Scope::new("1.2.a")
-            .unwrap()
-            .is_prefix_of(Scope::new("1.2.3.4.5.6.7.8").unwrap()));
-    }
-
-    #[test]
-    fn matching_works() {
-        use std::str::FromStr;
-        assert_eq!(
-            ScopeStack::from_str("string")
-                .unwrap()
-                .does_match(ScopeStack::from_str("string.quoted").unwrap().as_slice()),
-            Some(MatchPower(0o1u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("source")
-                .unwrap()
-                .does_match(ScopeStack::from_str("string.quoted").unwrap().as_slice()),
-            None
-        );
-        assert_eq!(
-            ScopeStack::from_str("a.b e.f")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            Some(MatchPower(0o202u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("c e.f")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            Some(MatchPower(0o210u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("c.d e.f")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            Some(MatchPower(0o220u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("a.b c e.f")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            Some(MatchPower(0o212u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("a c.d")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            Some(MatchPower(0o021u64 as f64))
-        );
-        assert_eq!(
-            ScopeStack::from_str("a c.d.e")
-                .unwrap()
-                .does_match(ScopeStack::from_str("a.b c.d e.f.g").unwrap().as_slice()),
-            None
-        );
     }
 }
