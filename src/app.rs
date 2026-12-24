@@ -35,7 +35,7 @@ use crate::forge::{Forge, ReviewSync};
 use crate::herdr::Herdr;
 use crate::icons::IconStyle;
 use crate::parallel;
-use crate::render::{Key, RenderCache, Rendered, Request, ViewTop, WAIT};
+use crate::render::{Key, RenderCache, Rendered, Request, ViewTop};
 use crate::review::ReviewStore;
 use crate::session::Session;
 use crate::theme::DiffTheme;
@@ -90,9 +90,6 @@ const COMMENT_POLL: Duration = Duration::from_millis(250);
 const RENDER_POLL: Duration = Duration::from_millis(5);
 /// While a notice to an agent is on its way, how often to look for news of it.
 const NOTIFY_POLL: Duration = Duration::from_millis(250);
-/// How long the first frame waits for its render. There's nothing on screen yet to
-/// be held up, and the syntaxes it needs may still be loading.
-const FIRST_WAIT: Duration = Duration::from_millis(150);
 
 /// Which pane the j/k keys act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -427,7 +424,6 @@ impl App {
     pub fn run(&mut self) -> Result<()> {
         let mut terminal = init_terminal();
         enable_mouse();
-        enable_enhanced_keys();
         let result = self.event_loop(&mut terminal);
         self.stop_sending(); // a notice left queued isn't typed after we're gone
         disable_enhanced_keys();
@@ -444,15 +440,19 @@ impl App {
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        self.cache.wait(FIRST_WAIT);
+        let mut first = true;
         while !self.quit {
             let diff_width = self.diff_pane_width(terminal.size()?.width);
             self.prepare_frame(diff_width);
-            self.cache.wait(WAIT);
 
             terminal.draw(|frame| crate::ui::draw(frame, self, diff_width))?;
             let last_draw = Instant::now();
             self.start_copies();
+            // Only now, as the answer can be slow to come and the first frame does
+            // without it. A key pressed meanwhile is kept for the event loop.
+            if std::mem::take(&mut first) {
+                enable_enhanced_keys();
+            }
 
             // Waking up only to look at the stores is no reason to draw again.
             while !self.wait_for_event()? {}

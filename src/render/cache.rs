@@ -265,6 +265,7 @@ impl RenderCache {
         self.repo.get_or_insert_with(|| PathBuf::from("."));
     }
 
+    #[cfg(test)]
     pub fn wait(&mut self, wait: Duration) {
         self.wait = wait;
     }
