@@ -11,6 +11,7 @@
 #![allow(clippy::mutable_key_type)]
 
 use super::regex::{Regex, Region};
+use super::required::Chars;
 use super::scope::*;
 use super::syntax_definition::*;
 use crate::syntect::parsing::syntax_definition::ContextId;
@@ -551,7 +552,12 @@ struct RegexMatch<'a> {
 /// re-searches that one pattern instead of clearing every entry. Clearing on
 /// every `fail` made each one re-scan to the end of the line, and a minified
 /// line with a branch on every `(` cost the square of its length.
-type SearchCache = HashMap<usize, (usize, Option<Region>), BuildHasherDefault<PtrHasher>>;
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct SearchCache {
+    found: HashMap<usize, (usize, Option<Region>), BuildHasherDefault<PtrHasher>>,
+    /// The characters on the line, by which most patterns can be told not to be there.
+    chars: Chars,
+}
 
 /// The search cache for `escape_stack`, by index into it. An escape is looked
 /// for before every token, and until the parser passes its match the answer
@@ -1075,7 +1081,10 @@ impl ParseState {
 
         let walk = LineWalk {
             match_start: start_at,
-            search_cache: HashMap::with_capacity_and_hasher(128, BuildHasherDefault::default()),
+            search_cache: SearchCache {
+                found: HashMap::with_capacity_and_hasher(128, BuildHasherDefault::default()),
+                chars: Chars::of(line),
+            },
             escape_cache: Vec::new(),
             regions: Region::new(),
             // Used for detecting loops with push/pop, see long comment above.
@@ -1680,6 +1689,14 @@ impl ParseState {
             }
             _ => (match_pat.regex(), true),
         };
+        if can_cache && !regex.spelled_by(search_cache.chars) {
+            debug_assert!(
+                !regex.finds(line, start, line.len()),
+                "{:?} matches a line without its characters",
+                regex.regex_str()
+            );
+            return None;
+        }
         // Only `MatchOperation::None` patterns must avoid zero-length matches; every other
         // operation legitimately needs them (lookaheads with branch/fail, empty patterns with
         // pop/set, etc.). The regex engine handles this via its `FIND_NOT_EMPTY` option.
@@ -1719,7 +1736,7 @@ impl ParseState {
                     .as_ref()
                     .is_none_or(|region| region.pos(0).unwrap().0 >= start)
         };
-        let found = match (can_cache && !cut).then(|| search_cache.entry(match_ptr)) {
+        let found = match (can_cache && !cut).then(|| search_cache.found.entry(match_ptr)) {
             Some(Entry::Occupied(entry)) if current(entry.get()) => entry.into_mut().1.as_ref(),
             // Passed, or searched from past `start` before a rewind: searched
             // again from here, and filed under here.

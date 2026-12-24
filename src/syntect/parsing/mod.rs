@@ -4,8 +4,10 @@
 //!
 //! [`SyntaxSet`]: struct.SyntaxSet.html
 
+mod ascii;
 mod parser;
 pub mod regex;
+mod required;
 mod scope;
 pub mod syntax_definition;
 mod syntax_set;

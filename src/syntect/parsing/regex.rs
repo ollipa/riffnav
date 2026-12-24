@@ -1,6 +1,12 @@
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
+use std::borrow::Cow;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use super::ascii::ascii;
+use super::required::{Chars, Required};
 
 /// An abstraction for regex patterns.
 ///
@@ -22,21 +28,91 @@ use std::sync::OnceLock;
 /// searched. It is a *necessary* condition only — a hit still runs the real
 /// engine — so nothing it says can add a match, and a debug build checks every
 /// rejection against the engine it skipped (see [`Regex::search`]).
+///
+/// ### Compiling less
+///
+/// Compiling costs more than searching for a file or two, so a pattern isn't compiled
+/// until a line has all that a match needs ([`Required`]). Then it's compiled for ASCII,
+/// if the line is all that, which is much smaller ([`ascii`]).
 #[derive(Debug)]
 pub struct Regex {
     regex_str: String,
-    regex: OnceLock<regex_impl::Regex>,
     prefilter: OnceLock<Option<Prefilter>>,
-    /// Lazily-compiled variant that won't match zero-length strings.
-    /// Used for `MatchOperation::None` patterns, where a zero-width match
-    /// would stall the parser at the same position.
-    ///
-    /// `None` means the pattern can only ever match zero-width, so compiling with
-    /// the engine's `FIND_NOT_EMPTY` option fails (fancy-regex reports
-    /// `PatternCanNeverMatch`). In that case searches return no match, which is
-    /// what the parser wants — a scope-only pattern that can only match
-    /// zero-width would stall.
-    regex_not_empty: OnceLock<Option<regex_impl::Regex>>,
+    required: OnceLock<Required>,
+    /// By [`Kind::slot`]. `None` for one that can't be had.
+    engines: [OnceLock<Option<Box<Engine>>>; 4],
+}
+
+/// The ways to compile a pattern.
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+    /// For text that is all ASCII.
+    ascii: bool,
+    /// Won't match zero-length strings. Used for `MatchOperation::None` patterns, where a
+    /// zero-width match would stall the parser at the same position. A pattern that can
+    /// only match those can't be compiled so (fancy-regex reports `PatternCanNeverMatch`),
+    /// and never matches, which is what the parser wants.
+    not_empty: bool,
+}
+
+impl Kind {
+    fn slot(self) -> usize {
+        usize::from(self.ascii) * 2 + usize::from(self.not_empty)
+    }
+}
+
+/// A compiled pattern. fancy-regex can compile in a second engine that seeks out where a
+/// match may start, which takes as long again to compile. That's only done once searching
+/// without it has taken as long, which for most patterns is never.
+#[derive(Debug)]
+struct Engine {
+    plain: regex_impl::Regex,
+    /// How long `plain` took to compile, and to search with since, in nanoseconds.
+    compiling: u64,
+    searching: AtomicU64,
+    seeking: OnceLock<Option<regex_impl::Regex>>,
+}
+
+impl Engine {
+    fn new(pattern: &str, kind: Kind) -> Option<Self> {
+        let started = Instant::now();
+        let plain = regex_impl::Regex::new(pattern, kind.not_empty, false).ok()?;
+        Some(Self {
+            plain,
+            compiling: nanos(started),
+            searching: AtomicU64::new(0),
+            seeking: OnceLock::new(),
+        })
+    }
+
+    /// `search` with what is best by now, which is `plain` for good if it's `settled`.
+    /// `compile` compiles the pattern to seek.
+    fn search(
+        &self,
+        settled: bool,
+        compile: impl FnOnce() -> Option<regex_impl::Regex>,
+        search: impl FnOnce(&regex_impl::Regex) -> bool,
+    ) -> bool {
+        if settled {
+            return search(&self.plain);
+        }
+        if self.searching.load(Ordering::Relaxed) >= self.compiling {
+            return search(
+                self.seeking
+                    .get_or_init(compile)
+                    .as_ref()
+                    .unwrap_or(&self.plain),
+            );
+        }
+        let started = Instant::now();
+        let found = search(&self.plain);
+        self.searching.fetch_add(nanos(started), Ordering::Relaxed);
+        found
+    }
+}
+
+fn nanos(since: Instant) -> u64 {
+    since.elapsed().as_nanos() as u64
 }
 
 /// What every match of a pattern has to begin with.
@@ -201,9 +277,9 @@ impl Regex {
     pub fn new(regex_str: String) -> Self {
         Self {
             regex_str,
-            regex: OnceLock::new(),
-            regex_not_empty: OnceLock::new(),
             prefilter: OnceLock::new(),
+            required: OnceLock::new(),
+            engines: Default::default(),
         }
     }
 
@@ -220,9 +296,9 @@ impl Regex {
         let _ = prefilter.set(None);
         Self {
             regex_str,
-            regex: OnceLock::new(),
-            regex_not_empty: OnceLock::new(),
             prefilter,
+            required: OnceLock::from(Required::default()),
+            engines: Default::default(),
         }
     }
 
@@ -249,7 +325,7 @@ impl Regex {
         text: &str,
         begin: usize,
         end: usize,
-        region: Option<&mut Region>,
+        mut region: Option<&mut Region>,
         allow_empty: bool,
     ) -> bool {
         // The prefilter, in front of whichever engine is
@@ -265,51 +341,106 @@ impl Regex {
                 // away. `regex-syntax` and Oniguruma are two readings of one
                 // pattern string, and this is where they would disagree.
                 debug_assert!(
-                    !self.regex().search(text, begin, end, None),
+                    !self.finds(text, begin, end),
                     "prefilter rejected a line the engine matches: {:?}",
                     self.regex_str
                 );
                 return false;
             }
         }
-        if allow_empty {
-            return self
-                .regex()
-                .search(text, begin, end, region.map(|r| &mut r.region));
+        let required = self.required.get_or_init(|| Required::of(&self.regex_str));
+        if !required.met_by(&text.as_bytes()[begin.min(end)..end.min(text.len())]) {
+            debug_assert!(
+                !self.finds(text, begin, end),
+                "{:?} matches without {required:?}",
+                self.regex_str
+            );
+            return false;
         }
-        match self.regex_not_empty() {
-            Some(regex) => regex.search(text, begin, end, region.map(|r| &mut r.region)),
-            None => false,
+        let kind = Kind {
+            ascii: text.is_ascii(),
+            // Its engine is much the slower, so not without need.
+            not_empty: !allow_empty && !required.never_empty,
+        };
+        let any = Kind {
+            ascii: false,
+            ..kind
+        };
+        let Some((kind, engine)) = self.engine(kind).or_else(|| self.engine(any)) else {
+            return false;
+        };
+        let found = engine.search(
+            required.regular && !kind.not_empty,
+            || regex_impl::Regex::new(&self.pattern(kind)?, kind.not_empty, true).ok(),
+            |regex| {
+                let region = region.as_deref_mut().map(|r| &mut r.region);
+                regex.search(text, begin, end, region)
+            },
+        );
+        debug_assert!(
+            !kind.ascii
+                || found
+                    == self.engine(any).is_some_and(|(_, engine)| {
+                        let mut other = Region::new();
+                        let found = engine
+                            .plain
+                            .search(text, begin, end, Some(&mut other.region));
+                        found && region.is_none_or(|region| *region == other)
+                    }),
+            "{:?} matches otherwise when it's for ASCII",
+            self.regex_str
+        );
+        found
+    }
+
+    /// Whether the pattern as it is matches, for checking what says it can't.
+    pub fn finds(&self, text: &str, begin: usize, end: usize) -> bool {
+        let kind = Kind {
+            ascii: false,
+            not_empty: false,
+        };
+        self.engine(kind)
+            .is_some_and(|(_, engine)| engine.plain.search(text, begin, end, None))
+    }
+
+    /// The compiled pattern, if it can be had this way.
+    fn engine(&self, kind: Kind) -> Option<(Kind, &Engine)> {
+        self.engines[kind.slot()]
+            .get_or_init(|| Engine::new(&self.pattern(kind)?, kind).map(Box::new))
+            .as_deref()
+            .map(|engine| (kind, engine))
+    }
+
+    /// What to compile, or `None` if it's no different for ASCII.
+    fn pattern(&self, kind: Kind) -> Option<Cow<'_, str>> {
+        match kind.ascii {
+            true => ascii(&self.regex_str).map(Cow::Owned),
+            false => Some(Cow::Borrowed(&self.regex_str)),
         }
+    }
+
+    /// Whether the pattern could match in a line with these characters.
+    pub fn spelled_by(&self, line: Chars) -> bool {
+        self.required().spelled_by(line)
+    }
+
+    fn required(&self) -> &Required {
+        self.required.get_or_init(|| Required::of(&self.regex_str))
     }
 
     fn prefilter(&self) -> Option<&Prefilter> {
         self.prefilter
-            .get_or_init(|| Prefilter::extract(&self.regex_str))
-            .as_ref()
-    }
-
-    fn regex(&self) -> &regex_impl::Regex {
-        self.regex.get_or_init(|| {
-            regex_impl::Regex::new(&self.regex_str).expect("regex string should be pre-tested")
-        })
-    }
-
-    fn regex_not_empty(&self) -> Option<&regex_impl::Regex> {
-        self.regex_not_empty
-            .get_or_init(|| regex_impl::Regex::new_find_not_empty(&self.regex_str).ok())
+            .get_or_init(|| match self.required().anything() {
+                true => None,
+                false => Prefilter::extract(&self.regex_str),
+            })
             .as_ref()
     }
 }
 
 impl Clone for Regex {
     fn clone(&self) -> Self {
-        Regex {
-            regex_str: self.regex_str.clone(),
-            regex: OnceLock::new(),
-            regex_not_empty: OnceLock::new(),
-            prefilter: OnceLock::new(),
-        }
+        Regex::new(self.regex_str.clone())
     }
 }
 
@@ -383,29 +514,17 @@ mod regex_impl {
     }
 
     impl Regex {
-        pub fn new(regex_str: &str) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
-            let result = fancy_regex::RegexBuilder::new(regex_str)
-                .oniguruma_mode(true)
-                .seek(true)
-                .build();
-            match result {
-                Ok(regex) => Ok(Regex { regex }),
-                Err(error) => Err(Box::new(error)),
-            }
-        }
-
-        pub fn new_find_not_empty(
+        pub fn new(
             regex_str: &str,
+            not_empty: bool,
+            seek: bool,
         ) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
-            let result = fancy_regex::RegexBuilder::new(regex_str)
+            let regex = fancy_regex::RegexBuilder::new(regex_str)
                 .oniguruma_mode(true)
-                .find_not_empty(true)
-                .seek(true)
-                .build();
-            match result {
-                Ok(regex) => Ok(Regex { regex }),
-                Err(error) => Err(Box::new(error)),
-            }
+                .find_not_empty(not_empty)
+                .seek(seek)
+                .build()?;
+            Ok(Regex { regex })
         }
 
         pub fn search(

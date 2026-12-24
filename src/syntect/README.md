@@ -8,13 +8,18 @@ an unreleased one. Once a release has the same speed, it can take this copy's pl
 ## What's different
 
 The commit that added this folder has syntect's files unchanged, so
-`git log -p -- src/syntect` shows everything done to them since. At the start that was:
+`git log -p -- src/syntect` shows everything done to them since. The main ones:
 
 - What riffnav doesn't use is gone: reading syntaxes and themes from YAML and plist, HTML,
   metadata, building syntax sets, Oniguruma, and syntect's tests, which need its test data.
 - `SearchCache` in `parsing/parser.rs` is keyed by the pointer as a `usize`, so that a
   `ParseState` can go from one thread to another.
 - `conjuncts` in `highlighting/selector.rs` isn't read, as the themes don't have it.
+- Regexes are searched and compiled less, in `parsing/regex.rs`. `parsing/required.rs` works
+  out what a line needs for a pattern to match, so that most are never tried on it.
+  `parsing/ascii.rs` makes patterns smaller for lines that are all ASCII. Debug builds check
+  every pattern this turns away against the full regex, so running one over real files is a
+  good test of a change here.
 
 `parse_line` can correct earlier lines (`ParseLineOutput::replayed`). riffnav ignores that:
 only syntaxes that use `branch` need it, and none of the ones here do.
