@@ -1,7 +1,6 @@
 //! Terminal modes riffnav turns on and off, and panics on other threads.
 
-use std::fs::File;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use std::{panic, thread};
 
@@ -69,6 +68,9 @@ pub(super) fn poll_event(wait: Duration) -> std::io::Result<bool> {
     const LOOK: Duration = Duration::from_micros(20);
     #[cfg(target_os = "linux")]
     {
+        use std::fs::File;
+        use std::sync::LazyLock;
+
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         static TTY: LazyLock<Option<File>> = LazyLock::new(|| File::open("/dev/tty").ok());
 

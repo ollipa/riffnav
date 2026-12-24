@@ -646,7 +646,7 @@ impl App {
 
     /// Blocks for the next event, bounded by [`App::idle_timeout`]. While a render
     /// is running it also looks for that between keys, and returns when one lands.
-    /// Whether there may be something new to draw.
+    /// Returns whether there may be something new to draw.
     fn wait_for_event(&mut self) -> Result<bool> {
         let only_watching = self.only_watching();
         let mut acted = true;

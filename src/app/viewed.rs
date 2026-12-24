@@ -48,7 +48,7 @@ impl App {
 
     /// Take in marks set outside this window, by `riffnav json viewed` or another
     /// window on the branch. Also fires after our own, where it changes nothing.
-    /// Whether there were any.
+    /// Returns whether there may be any.
     pub(super) fn poll_review(&mut self) -> bool {
         let changed = self.review_watch.as_ref().is_some_and(StoreWatch::changed);
         if changed {

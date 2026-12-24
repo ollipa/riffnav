@@ -33,3 +33,8 @@ rustix = { version = "1.1.6", features = ["event"] }
 
 [dev-dependencies]
 insta = "1.48.0"
+
+[profile.release]
+# Slower to build, for 6-10% less CPU and a smaller binary.
+lto = "fat"
+codegen-units = 1

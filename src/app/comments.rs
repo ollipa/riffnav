@@ -147,8 +147,7 @@ impl App {
 
     /// Reload the store when the watcher reports the file changed, so a note an
     /// agent just wrote appears here. Also fires after our own save, where the
-    /// reload is a harmless no-op beyond one re-splice.
-    /// Whether it did.
+    /// reload is a harmless no-op beyond one re-splice. Returns whether it reloaded.
     pub(super) fn poll_comments(&mut self) -> bool {
         if !self.comment_watch.as_ref().is_some_and(StoreWatch::changed) {
             return false;
