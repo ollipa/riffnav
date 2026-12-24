@@ -19,10 +19,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, focused: bool) {
     let style = app.icon_style;
     let inner = (area.width as usize).saturating_sub(1); // content width, minus border
 
+    // The list always shows the selected row, so one further from it than the pane
+    // is tall is off screen, and only has to take up its line.
+    let selected = app.tree_state.selected().unwrap_or(0);
+    let reach = usize::from(area.height);
+
     let items: Vec<ListItem> = app
         .rows
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(at, row)| {
+            if at.abs_diff(selected) > reach {
+                return ListItem::new("");
+            }
             let indent = "  ".repeat(row.depth);
             match row.kind {
                 RowKind::Dir { expanded, .. } => {
