@@ -11,6 +11,8 @@
 //! The diff itself never sees the parser's tokens, because two sides can parse the
 //! same text differently, which would make unchanged code look changed.
 
+use std::cmp::Ordering::{Equal, Greater, Less};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -55,25 +57,22 @@ pub fn changes(
             .map(|row| moves.at(row).and_then(|mark| mark.twin))
             .collect(),
     };
-    let line = |row: usize| Line::new(&rows[row].text, &tokens[row]);
+    let mut ids = Ids::default();
+    let mut line = |row: usize| Line::new(&rows[row].text, &tokens[row], &mut ids);
     for (mut removed, mut added) in change_runs(rows) {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
         removed.retain(|&row| moves.at(row).is_none());
         added.retain(|&row| moves.at(row).is_none());
+        if removed.is_empty() || added.is_empty() {
+            continue;
+        }
         let lines: Vec<Line> = added.iter().map(|&row| line(row)).collect();
         let mut next = 0;
         for &old_row in &removed {
             let old = line(old_row);
-            let window = lines.iter().enumerate().skip(next).take(PARTNER_WINDOW);
-            let best = window
-                .filter_map(|(at, new)| {
-                    let edit = compare(&old, new)?;
-                    (edit.similarity >= MIN_SIMILARITY).then_some((at, edit))
-                })
-                .max_by(|a, b| a.1.similarity.total_cmp(&b.1.similarity));
-            if let Some((at, edit)) = best {
+            if let Some((at, edit)) = partner(&old, &lines, next) {
                 let (old_marks, new_marks) = marks(&old, &lines[at], edit.spans);
                 out.emphasis[old_row] = old_marks;
                 out.emphasis[added[at]] = new_marks;
@@ -85,6 +84,77 @@ pub fn changes(
     out
 }
 
+/// The line `old` was edited into, among the [`PARTNER_WINDOW`] of `lines` from
+/// `next` on: the most similar, and the last of those that tie.
+fn partner(old: &Line, lines: &[Line], next: usize) -> Option<(usize, Edit)> {
+    let window = lines.iter().enumerate().skip(next).take(PARTNER_WINDOW);
+    let mut window: Vec<(usize, f32)> = window
+        .map(|(at, new)| (at, most_similar(old, new)))
+        .filter(|(_, most)| *most >= MIN_SIMILARITY)
+        .collect();
+    // The likeliest first, as a good match rules out most of the others.
+    window.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut best: Option<(usize, Edit)> = None;
+    for (at, most) in window {
+        let beaten = |(best_at, best): &(usize, Edit), similarity: f32| {
+            (best.similarity, *best_at) > (similarity, at)
+        };
+        if best.as_ref().is_some_and(|best| beaten(best, most)) {
+            continue;
+        }
+        let Some(edit) = compare(old, &lines[at]) else {
+            continue;
+        };
+        if edit.similarity >= MIN_SIMILARITY
+            && !best
+                .as_ref()
+                .is_some_and(|best| beaten(best, edit.similarity))
+        {
+            best = Some((at, edit));
+        }
+    }
+    best
+}
+
+/// How similar two lines could be at the most, going by the tokens they share in
+/// any order. Far cheaper than [`compare`], which most pairs in a rewritten block
+/// can do without.
+fn most_similar(old: &Line, new: &Line) -> f32 {
+    let (mut a, mut b) = (old.sorted.iter().peekable(), new.sorted.iter().peekable());
+    let mut matched = 0;
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        match x.cmp(y) {
+            Less => _ = a.next(),
+            Greater => _ = b.next(),
+            Equal => {
+                matched += x.1 as usize;
+                a.next();
+                b.next();
+            }
+        }
+    }
+    similarity(matched, old, new)
+}
+
+/// The share of two lines' ink that's in the `matched` part of each.
+fn similarity(matched: usize, old: &Line, new: &Line) -> f32 {
+    match old.ink + new.ink {
+        0 => 1.0,
+        total => 2.0 * matched as f32 / total as f32,
+    }
+}
+
+/// A number for each distinct token, so comparing two is comparing numbers.
+#[derive(Default)]
+struct Ids<'a>(HashMap<&'a str, u32>);
+
+impl<'a> Ids<'a> {
+    fn of(&mut self, word: &'a str) -> u32 {
+        let next = self.0.len() as u32;
+        *self.0.entry(word).or_insert(next)
+    }
+}
+
 /// A row's text cut into tokens, with what its syntax says about them.
 struct Line<'a> {
     text: &'a str,
@@ -92,21 +162,34 @@ struct Line<'a> {
     /// Token byte ranges, empty for a line too long to compare.
     ranges: Vec<Range<usize>>,
     words: Vec<&'a str>,
+    /// The number of each token. See [`Ids`].
+    ids: Vec<u32>,
+    /// The number and ink of each token that has any, in order of number.
+    sorted: Vec<(u32, u32)>,
+    ink: usize,
 }
 
 impl<'a> Line<'a> {
-    fn new(text: &'a str, syntax: &'a Tokens) -> Self {
+    fn new(text: &'a str, syntax: &'a Tokens, known: &mut Ids<'a>) -> Self {
         let ranges = if text.len() > MAX_LINE_BYTES {
             Vec::new()
         } else {
             tokens::split(text)
         };
-        let words = ranges.iter().map(|r| &text[r.clone()]).collect();
+        let words: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        let ids: Vec<u32> = words.iter().map(|word| known.of(word)).collect();
+        let inks = words.iter().map(|word| ink(word) as u32);
+        let mut sorted: Vec<(u32, u32)> = ids.iter().copied().zip(inks).collect();
+        sorted.retain(|(_, ink)| *ink > 0);
+        sorted.sort_unstable();
         Self {
             text,
             syntax,
             ranges,
             words,
+            ids,
+            ink: sorted.iter().map(|(_, ink)| *ink as usize).sum(),
+            sorted,
         }
     }
 
@@ -151,7 +234,7 @@ fn compare(old: &Line, new: &Line) -> Option<Edit> {
     }
     let mut matched = 0;
     let mut spans = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, &old.words, &new.words) {
+    for op in capture_diff_slices(Algorithm::Myers, &old.ids, &new.ids) {
         let (old_span, new_span) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
             matched += old.words[old_span].iter().map(|t| ink(t)).sum::<usize>();
@@ -162,14 +245,10 @@ fn compare(old: &Line, new: &Line) -> Option<Edit> {
             });
         }
     }
-
-    let total = ink(old.text) + ink(new.text);
-    let similarity = if total == 0 {
-        1.0
-    } else {
-        2.0 * matched as f32 / total as f32
-    };
-    Some(Edit { similarity, spans })
+    Some(Edit {
+        similarity: similarity(matched, old, new),
+        spans,
+    })
 }
 
 /// The byte ranges to emphasize in two paired lines, from the spans that differ.
