@@ -25,6 +25,17 @@ pub(super) struct Blob {
     pub(super) first: Option<String>,
 }
 
+impl Blob {
+    /// `text`, which is within the size limit, as if git had it.
+    pub(super) fn of(text: &str) -> Self {
+        let first = text.lines().next().unwrap_or_default();
+        Self {
+            text: Some(text.to_string()),
+            first: (first.len() <= MAX_LINE_BYTES).then(|| first.to_string()),
+        }
+    }
+}
+
 /// A blob, if git has it. A cancelled job doesn't wait for git, and neither does
 /// quitting, so nothing's left running.
 pub(super) fn read_blob(repo: &Path, id: &str, cancelled: &AtomicBool) -> Option<Blob> {

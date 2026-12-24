@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::classes::ClassRun;
@@ -11,7 +12,7 @@ use super::copies::{self, CopyIndex, Git};
 use super::highlight::{self, HunkStart, MAX_FILE_BYTES, Parsing};
 use super::layout::aligned;
 use super::moves::{FileMoves, MoveIndex};
-use super::starts::StartReader;
+use super::starts::{self, StartReader};
 use super::tokens::Tokens;
 use super::words;
 use crate::diff::{FileDiff, Row, RowKind, change_runs};
@@ -27,19 +28,26 @@ pub struct Detail {
     pub opposite: Vec<Option<usize>>,
 }
 
-/// Work out `file`, whose rows are `rows`. With `syntax`, that's the colors too,
-/// read from the repository at `repo`, but only for the rows before `until`, which
-/// spares parsing the rest of a big file.
+/// Where to read the old side of a file, for what's above its hunks.
+#[derive(Clone, Copy)]
+pub enum OldSide<'a> {
+    /// From the repository here, by the blob the diff names.
+    Repo(&'a Path),
+    Text(&'a str),
+}
+
+/// Work out `file`, whose rows are `rows`. With `syntax`, that's the colors too, but
+/// only for the rows before `until`, which spares parsing the rest of a big file.
 pub fn detail(
     file: &FileDiff,
     rows: &[Row],
     moves: &FileMoves,
-    syntax: Option<&Path>,
+    syntax: Option<OldSide>,
     until: usize,
 ) -> Detail {
     let named = highlight::language(file, rows).map(|syntax| syntax.name.as_str());
-    let parse = |repo: &Path| {
-        let parse = AssertUnwindSafe(|| parse_until(file, rows, repo, until));
+    let parse = |old: OldSide| {
+        let parse = AssertUnwindSafe(|| parse_until(file, rows, old, until));
         // A panic costs the file its colors, as it does in the window.
         panic::catch_unwind(parse).ok()
     };
@@ -69,7 +77,7 @@ pub fn detail(
 
 type Parsed = (Option<&'static str>, Vec<Vec<ClassRun>>, Vec<Tokens>);
 
-fn parse_until(file: &FileDiff, rows: &[Row], repo: &Path, until: usize) -> Parsed {
+fn parse_until(file: &FileDiff, rows: &[Row], old: OldSide, until: usize) -> Parsed {
     // Whole hunks, so a change isn't cut in two: its marks need both halves.
     let is_header = |row: &Row| matches!(row.kind, RowKind::HunkHeader { .. });
     let later = rows.iter().skip(until).position(is_header);
@@ -79,10 +87,13 @@ fn parse_until(file: &FileDiff, rows: &[Row], repo: &Path, until: usize) -> Pars
         raw: first_hunks(&file.raw, hunks).to_string(),
         ..file.clone()
     });
-    let reader = StartReader::new(repo);
-    let parsing = reader
-        .read(shorter.as_ref().unwrap_or(file), &AtomicBool::new(false))
-        .expect("nothing cancels it");
+    let shown = shorter.as_ref().unwrap_or(file);
+    let parsing = match old {
+        OldSide::Repo(repo) => StartReader::new(repo)
+            .read(shown, &AtomicBool::new(false))
+            .expect("nothing cancels it"),
+        OldSide::Text(text) => Arc::new(starts::read_from(shown, text)),
+    };
 
     // Within the last hunk, a change that only adds or only removes needs no other
     // half, so a new file is parsed no further than asked.

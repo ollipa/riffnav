@@ -35,7 +35,7 @@ pub(crate) use self::blobs::read_blobs;
 pub use self::cache::{Key, Prefetch, RenderCache, Request};
 pub use self::classes::ClassRun;
 pub use self::copies::{CopyIndex, Git};
-pub use self::export::{Detail, copies, detail, line_classes, splits};
+pub use self::export::{Detail, OldSide, copies, detail, line_classes, splits};
 pub(crate) use self::highlight::MAX_FILE_BYTES;
 pub use self::highlight::MAX_LINE_BYTES;
 pub use self::highlight::warm_up;

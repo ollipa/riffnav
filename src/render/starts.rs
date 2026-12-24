@@ -19,14 +19,14 @@
 
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use twox_hash::XxHash3_128;
 
-use super::blobs::read_blob;
+use super::blobs::{Blob, read_blob};
 use super::highlight::{self, HunkStart, Parsing};
 use crate::diff::{self, FileDiff, Hunk, Row, RowKind};
 
@@ -64,7 +64,8 @@ impl StartReader {
         if let Some(starts) = self.known().get(&source) {
             return Some(starts.clone());
         }
-        let read = AssertUnwindSafe(|| read(file, &self.repo, cancelled));
+        let read =
+            AssertUnwindSafe(|| read(file, |id| read_blob(&self.repo, id, cancelled), cancelled));
         let starts = match panic::catch_unwind(read) {
             Ok(None) => return None,
             Ok(Some(starts)) => Arc::new(starts),
@@ -96,8 +97,19 @@ pub(super) fn reads_language(file: &FileDiff, rows: &[Row]) -> bool {
     highlight::wants_first_line(file, rows) && old_blob(&file.raw).is_some()
 }
 
-/// Work out how to parse `file`, running git in `repo`. `None` if `cancelled`.
-fn read(file: &FileDiff, repo: &Path, cancelled: &AtomicBool) -> Option<Parsing> {
+/// How to parse `file`, whose old side is `old` rather than a blob git has.
+pub(super) fn read_from(file: &FileDiff, old: &str) -> Parsing {
+    let blob = |_: &str| Some(Blob::of(old));
+    read(file, blob, &AtomicBool::new(false)).expect("nothing cancels it")
+}
+
+/// Work out how to parse `file`, reading its old side with `blob` if that's needed.
+/// `None` if `cancelled`.
+fn read(
+    file: &FileDiff,
+    blob: impl Fn(&str) -> Option<Blob>,
+    cancelled: &AtomicBool,
+) -> Option<Parsing> {
     #[cfg(test)]
     assert_ne!(file.path(), tests::PANIC_PATH, "injected");
     let rows = diff::rows(file);
@@ -116,7 +128,7 @@ fn read(file: &FileDiff, repo: &Path, cancelled: &AtomicBool) -> Option<Parsing>
     // for its first line, and keeps the rest for its hunk starts.
     let wanted = (named.is_some() && matched && needed) || reads_language(file, &rows);
     let blob = match old_blob(&file.raw).filter(|_| wanted) {
-        Some(id) => read_blob(repo, id, cancelled),
+        Some(id) => blob(id),
         None => None,
     };
     if blob.is_none() && cancelled.load(Ordering::Relaxed) {
@@ -249,7 +261,8 @@ pub(super) mod tests {
         }
 
         fn parsing(&self, file: &FileDiff) -> Parsing {
-            read(file, &self.0, &AtomicBool::new(false)).unwrap()
+            let cancelled = AtomicBool::new(false);
+            read(file, |id| read_blob(&self.0, id, &cancelled), &cancelled).unwrap()
         }
 
         fn starts(&self, file: &FileDiff) -> Vec<HunkStart> {

@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use serde::Serialize;
 
 use super::content::{Line, kind, line_skipped};
-use super::view::{Shown, View, rev};
+use super::view::{Shown, View};
 use super::{Failure, class_spans, fail};
 use crate::autodiff::{DiffSource, View as GitView};
 use crate::diff::{self, FileDiff, Row, path};
@@ -34,10 +34,12 @@ pub fn lines(
     max_bytes: Option<usize>,
     syntax: bool,
 ) -> Result<Lines, Failure> {
-    let files = view.named(path)?;
-    let Some(file) = files.into_iter().find(|f| f.new_path.is_some()) else {
+    view.named(path)?;
+    let here = |file: &FileDiff| file.path() == path && file.new_path.is_some();
+    let Some(at) = view.files.iter().position(here) else {
         return fail("no_text", format!("{path} is deleted in this view"));
     };
+    let file = &view.files[at];
     let text = new_side(view, file)?;
     let all: Vec<&str> = text.lines().collect();
 
@@ -93,7 +95,7 @@ pub fn lines(
     Ok(Lines {
         view: view.shown.clone(),
         path: path.to_string(),
-        rev: rev(file),
+        rev: view.identity(at).1,
         total: all.len(),
         next: (next < wanted.end).then_some(next + 1),
         lines: fit,

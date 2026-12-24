@@ -256,7 +256,7 @@ mod tests {
         let mut app = app(&diff(&["a", "b", "c", "d", "e"], &[]));
         started(&mut app);
         app.cache.clear();
-        app.review.toggle(app.file_hashes[2], "c");
+        app.review.mark(app.file_hashes[2], "c", true, None);
         press(&mut app, Char('v'));
         assert_eq!(file_name(&app).as_deref(), Some("b"));
         // The next `v` skips c, and a has just been viewed.
@@ -268,8 +268,8 @@ mod tests {
         let mut app = app(&diff(&["a", "b", "c", "d"], &[]));
         started(&mut app);
         app.cache.clear();
-        app.review.toggle(app.file_hashes[1], "b");
-        app.review.toggle(app.file_hashes[3], "d");
+        app.review.mark(app.file_hashes[1], "b", true, None);
+        app.review.mark(app.file_hashes[3], "d", true, None);
         press(&mut app, Char('V'));
         assert_eq!(file_name(&app).as_deref(), Some("c"));
         assert_eq!(started(&mut app), ["c", "a"], "round to a");

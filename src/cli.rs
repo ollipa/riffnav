@@ -211,6 +211,9 @@ pub enum JsonCmd {
     Files {
         #[command(flatten)]
         view: ViewArgs,
+        /// Only what changed since each file was last marked viewed
+        #[arg(long)]
+        since_viewed: bool,
         /// Leave out the syntax classes, which take the most time
         #[arg(long)]
         no_syntax: bool,
@@ -234,6 +237,9 @@ pub enum JsonCmd {
     Lines {
         #[command(flatten)]
         view: ViewArgs,
+        /// Only what changed since each file was last marked viewed
+        #[arg(long)]
+        since_viewed: bool,
         /// The first line, counted from 1
         #[arg(long, value_name = "N", value_parser = at_least_one)]
         from: usize,
@@ -254,6 +260,9 @@ pub enum JsonCmd {
     Search {
         #[command(flatten)]
         view: ViewArgs,
+        /// Only what changed since each file was last marked viewed
+        #[arg(long)]
+        since_viewed: bool,
         /// Matches to give before stopping
         #[arg(long, value_name = "N", default_value_t = 1000)]
         max: usize,

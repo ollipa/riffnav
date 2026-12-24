@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use twox_hash::XxHash3_128;
 
+use super::since::Since;
 use super::{Failure, fail};
 use crate::autodiff::{self, DiffSource, GitDiff};
 use crate::cli::ViewArgs;
@@ -29,6 +30,8 @@ pub struct View {
     pub git: GitDiff,
     /// In the order the tree lists them.
     pub files: Vec<FileDiff>,
+    /// Set when `files` are only what's new since they were marked viewed.
+    pub since: Option<Since>,
 }
 
 impl View {
@@ -83,6 +86,15 @@ impl View {
             shown,
             git,
             files: files.collect(),
+            since: None,
+        }
+    }
+
+    /// The hash and `rev` of the file at `at`, as the overview has them.
+    pub fn identity(&self, at: usize) -> (String, String) {
+        match &self.since {
+            Some(since) => (hex(since.files[at].hash), since.files[at].rev.clone()),
+            None => (hex(viewed_hash(&self.files[at])), rev(&self.files[at])),
         }
     }
 
@@ -90,10 +102,20 @@ impl View {
     /// round, which git shows as one deleted and one added.
     pub fn named(&self, path: &str) -> Result<Vec<&FileDiff>, Failure> {
         let files: Vec<&FileDiff> = self.files.iter().filter(|f| f.path() == path).collect();
+        if files.is_empty() && self.lacks_comparison(path) {
+            let message = format!("there's no earlier version of {path} to compare with");
+            return fail("no_comparison", message);
+        }
         if files.is_empty() {
             return fail("no_such_file", format!("{path} is not in this view"));
         }
         Ok(files)
+    }
+
+    /// Whether `path` is only missing for having nothing to compare with.
+    pub fn lacks_comparison(&self, path: &str) -> bool {
+        let since = self.since.as_ref();
+        since.is_some_and(|since| since.without.contains(path))
     }
 }
 

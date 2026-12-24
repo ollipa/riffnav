@@ -11,16 +11,22 @@
 //! location, scoping and sweeping are shared with inline comments (see
 //! [`crate::state`]).
 //!
+//! A mark also remembers what was seen, to tell later what's new since (see
+//! [`crate::since`]). The text of the file goes in a directory beside the scope's
+//! file, readable only by the user, and is deleted once no mark refers to it.
+//!
 //! Outside a git repo (e.g. an arbitrary diff piped in) the store is
 //! session-only: toggling still works, nothing persists.
 
-use std::collections::HashMap;
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use twox_hash::XxHash3_128;
 
+use crate::comment::snapshot::Text;
+use crate::since::{Seen, same_blob};
 use crate::state::{self, DAY_SECS};
 
 /// One reviewed file: enough to prune by age and to make the on-disk file
@@ -30,6 +36,25 @@ struct Entry {
     path: String,
     /// Unix seconds when this file was last marked viewed.
     seen: u64,
+    /// The blobs on each side of what was seen, as [`Seen`] has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new: Option<String>,
+    /// The name its text is kept under, while there's a use for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+/// An earlier version of a file that was marked viewed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Earlier {
+    /// Unix seconds when it was marked.
+    pub at: u64,
+    /// The old side's blob then, if known.
+    pub old: Option<String>,
+    /// The new side then.
+    pub text: String,
 }
 
 /// On-disk shape of a single `<branch>.json`. `files` maps a hex diff-hash to
@@ -151,7 +176,9 @@ impl ReviewStore {
         };
         self.read()?;
         f(self);
-        self.save()
+        self.save()?;
+        self.prune();
+        Ok(())
     }
 
     pub fn is_viewed(&self, hash: u128) -> bool {
@@ -183,31 +210,144 @@ impl ReviewStore {
         hashes.iter().filter(|h| self.is_viewed(**h)).count()
     }
 
-    /// Flip the viewed state of `hash`, returning the new state (`true` = now
-    /// viewed). A mark that can't be saved still stands in this window.
-    pub fn toggle(&mut self, hash: u128, path: &str) -> bool {
-        let viewed = !self.is_viewed(hash);
-        if self.set(hash, path, viewed).is_err() {
-            self.apply(hash, path, viewed);
+    /// Mark `hash` viewed or not in this window and on disk. A change that can't be
+    /// saved still stands in this window.
+    pub fn mark(&mut self, hash: u128, path: &str, viewed: bool, seen: Option<Seen>) {
+        if self.set(hash, path, viewed, seen).is_err() {
+            self.apply(hash, path, viewed, None);
         }
-        viewed
     }
 
-    /// Mark `hash` viewed or not, and save it. `path` is recorded for
-    /// readability/GC.
-    pub fn set(&mut self, hash: u128, path: &str, viewed: bool) -> io::Result<()> {
-        self.update(|store| store.apply(hash, path, viewed))
+    /// Mark `hash` viewed or not, and save it, along with what was `seen` if that's
+    /// known. Taking a mark away forgets every version of the file at `path`.
+    pub fn set(
+        &mut self,
+        hash: u128,
+        path: &str,
+        viewed: bool,
+        seen: Option<Seen>,
+    ) -> io::Result<()> {
+        self.update(|store| store.apply(hash, path, viewed, seen))
     }
 
-    fn apply(&mut self, hash: u128, path: &str, viewed: bool) {
-        if viewed {
-            let entry = Entry {
-                path: path.to_string(),
-                seen: state::now_unix(),
-            };
-            self.files.insert(hash, entry);
-        } else {
+    fn apply(&mut self, hash: u128, path: &str, viewed: bool, seen: Option<Seen>) {
+        if !viewed {
             self.files.remove(&hash);
+            for entry in self.files.values_mut().filter(|e| e.path == path) {
+                (entry.old, entry.new, entry.text) = (None, None, None);
+            }
+            return;
+        }
+        let mut entry = Entry {
+            path: path.to_string(),
+            seen: state::now_unix(),
+            old: None,
+            new: None,
+            text: None,
+        };
+        if let Some(seen) = seen
+            && let Some(key) = self.keep(&seen.text)
+        {
+            let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+                (Some(a), Some(b)) => same_blob(a, b),
+                _ => false,
+            };
+            (entry.old, entry.new) = (seen.old, Some(seen.new));
+            // One that goes on from where an earlier one ended, as the next commit
+            // does, means both have been seen.
+            let others = self.files.iter().filter(|(other, _)| **other != hash);
+            let before = others
+                .map(|(_, e)| e)
+                .filter(|e| e.path == path && e.old.is_some() && same(&e.new, &entry.old))
+                .max_by_key(|e| e.seen);
+            if let Some(before) = before {
+                entry.old = before.old.clone();
+            }
+            // The latest from the same start is the only one to compare with.
+            for other in self.files.values_mut().filter(|e| e.path == path) {
+                if same(&other.old, &entry.old) {
+                    other.text = None;
+                }
+            }
+            entry.text = Some(key);
+        }
+        self.files.insert(hash, entry);
+    }
+
+    /// Whether an earlier version of `path` is kept.
+    pub fn knows(&self, path: &str) -> bool {
+        let mut entries = self.files.values();
+        entries.any(|e| e.path == path && e.text.is_some())
+    }
+
+    /// The version of `path` to compare with, for a diff whose old side is blob
+    /// `old`: the latest marked in a diff from the same start, or else the latest.
+    pub fn earlier(&self, path: &str, old: Option<&str>) -> Option<Earlier> {
+        let entries = self.files.values();
+        let entry = entries
+            .filter(|e| e.path == path && e.text.is_some())
+            .max_by_key(|e| {
+                let start = e.old.as_deref().zip(old);
+                (start.is_some_and(|(a, b)| same_blob(a, b)), e.seen)
+            })?;
+        let key = entry.text.as_deref()?;
+        // It came from a file anyone could edit, so it's not trusted as a path.
+        let valid = key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        let file = self.texts().filter(|_| valid)?.join(key);
+        Some(Earlier {
+            at: entry.seen,
+            old: entry.old.clone(),
+            text: std::fs::read_to_string(file).ok()?,
+        })
+    }
+
+    /// The directory the texts of this scope are in.
+    fn texts(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_extension("seen"))
+    }
+
+    /// Write `text` where only the user can read it, and return the name it's under.
+    fn keep(&self, text: &str) -> Option<String> {
+        let dir = self.texts()?;
+        let text = Text::new(text);
+        std::fs::create_dir_all(dir.parent()?).ok()?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).ok()?;
+        // Written aside, as someone may be reading the same text. The lock keeps other
+        // writers out, and what an interrupted one leaves is pruned.
+        let aside = dir.join("new");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&aside).ok()?;
+        file.write_all(text.text.as_bytes()).ok()?;
+        std::fs::rename(&aside, dir.join(&text.key)).ok()?;
+        Some(text.key)
+    }
+
+    /// Delete the texts no mark refers to any more.
+    fn prune(&self) {
+        let Some(dir) = self.texts() else { return };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let used: HashSet<&str> = self
+            .files
+            .values()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|name| !used.contains(name)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        if used.is_empty() {
+            let _ = std::fs::remove_dir(&dir);
         }
     }
 
@@ -323,7 +463,7 @@ mod tests {
     #[test]
     fn old_marks_move_to_the_new_hash() {
         let mut store = ReviewStore::disabled();
-        store.toggle(legacy_file_hash(RAW), "f");
+        store.mark(legacy_file_hash(RAW), "f", true, None);
         store.rekey(vec![(legacy_file_hash(RAW), file_hash(RAW))]);
         assert!(store.is_viewed(file_hash(RAW)));
         assert!(!store.is_viewed(legacy_file_hash(RAW)));
@@ -345,13 +485,13 @@ mod tests {
     }
 
     #[test]
-    fn toggle_round_trips_and_reports_state() {
+    fn a_mark_can_be_set_and_taken_away() {
         let mut store = ReviewStore::disabled();
         let h = file_hash(RAW);
         assert!(!store.is_viewed(h));
-        assert!(store.toggle(h, "f")); // now viewed
+        store.mark(h, "f", true, None);
         assert!(store.is_viewed(h));
-        assert!(!store.toggle(h, "f")); // back to unviewed
+        store.mark(h, "f", false, None);
         assert!(!store.is_viewed(h));
     }
 
@@ -360,14 +500,14 @@ mod tests {
         let mut store = ReviewStore::disabled();
         let a = file_hash("a");
         let b = file_hash("b");
-        store.toggle(a, "a");
+        store.mark(a, "a", true, None);
         assert_eq!(store.count_viewed(&[a, b]), 1);
     }
 
     #[test]
     fn disabled_store_never_records_a_path() {
         let mut store = ReviewStore::disabled();
-        store.toggle(file_hash(RAW), "f");
+        store.mark(file_hash(RAW), "f", true, None);
         assert!(store.path.is_none());
     }
 
@@ -378,12 +518,12 @@ mod tests {
         let mut store = ReviewStore::with_path(path.clone());
         let hash = file_hash(RAW);
 
-        store.toggle(hash, "f");
+        store.mark(hash, "f", true, None);
         let text = std::fs::read_to_string(&path).expect("file written");
         let parsed: StoreFile = serde_json::from_str(&text).expect("valid json");
         assert!(parsed.files.contains_key(&format!("{hash:032x}")));
 
-        store.toggle(hash, "f");
+        store.mark(hash, "f", false, None);
         assert!(!path.exists());
     }
 
@@ -396,13 +536,13 @@ mod tests {
         let mut theirs = ReviewStore::with_path(path);
         let (a, b) = (file_hash("a"), file_hash("b"));
 
-        theirs.set(a, "a", true).unwrap();
-        assert!(ours.toggle(b, "b"));
+        theirs.set(a, "a", true, None).unwrap();
+        ours.mark(b, "b", true, None);
         assert!(ours.is_viewed(a), "read back with our own write");
         theirs.reload();
         assert!(theirs.is_viewed(a) && theirs.is_viewed(b));
 
-        theirs.set(a, "a", false).unwrap();
+        theirs.set(a, "a", false, None).unwrap();
         ours.reload();
         assert!(!ours.is_viewed(a) && ours.is_viewed(b));
     }

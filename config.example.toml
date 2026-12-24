@@ -49,7 +49,7 @@
 
 # How long (days) to keep "viewed" review marks (toggled with `v`). Marks are
 # saved per repo + branch; a branch untouched for longer is forgotten, as are
-# older marks within an active branch.
+# older marks within an active branch, and the file texts kept with them.
 # review_retention_days = 90
 
 # After marking a file viewed with `v`, jump to the next unviewed file so review

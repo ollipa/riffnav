@@ -101,6 +101,8 @@ to show.
   `m` jumps between the two ends.
 - **Viewed marks.** `v` marks a file viewed, like GitHub's checkbox. Marks are
   kept per repository and branch, and a file reverts to unviewed when it changes.
+  A copy of the file's text is kept with the mark, readable only by you, so
+  `riffnav json` can tell what changed since.
 - **Review comments.** `c` leaves a note on a line. `Ctrl-O` moves a long note
   into `$EDITOR`. When the file is edited, a note follows its code. If its line
   was rewritten or deleted, it moves to the replacement or the nearest line left,

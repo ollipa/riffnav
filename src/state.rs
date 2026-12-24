@@ -60,7 +60,8 @@ pub fn detect_scope() -> Option<(String, String)> {
 
 /// Delete scope files not modified within `retention`, and remove repo
 /// directories left empty, except for `keep` (the scope being opened now) and any
-/// file beside it that differs only in extension, such as its unsent list.
+/// file or directory beside it that differs only in extension, such as its unsent
+/// list.
 /// Entirely best-effort: any IO error just leaves that entry in place.
 pub fn sweep(dir: &Path, retention: u64, keep: &Path) {
     let Ok(repos) = std::fs::read_dir(dir) else {
@@ -82,7 +83,11 @@ pub fn sweep(dir: &Path, retention: u64, keep: &Path) {
                 continue;
             }
             if file_age(&fpath).is_some_and(|age| age > retention) {
-                let _ = std::fs::remove_file(&fpath);
+                // A scope's directory is as old as the last file put in it.
+                let _ = match fpath.is_dir() {
+                    true => std::fs::remove_dir_all(&fpath),
+                    false => std::fs::remove_file(&fpath),
+                };
             } else {
                 remaining += 1;
             }
@@ -260,9 +265,15 @@ mod tests {
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_modified(UNIX_EPOCH).unwrap();
         }
+        let texts = [&keep, &other].map(|path| path.with_extension("seen"));
+        for texts in &texts {
+            assert!(write_atomic(&texts.join("text"), b"x"));
+            let dir = std::fs::File::open(texts).unwrap();
+            dir.set_modified(UNIX_EPOCH).unwrap();
+        }
         sweep(&dir, DAY_SECS, &keep);
-        assert!(files[0].iter().all(|path| path.exists()));
-        assert!(!files[1].iter().any(|path| path.exists()));
+        assert!(files[0].iter().chain([&texts[0]]).all(|path| path.exists()));
+        assert!(!files[1].iter().chain([&texts[1]]).any(|path| path.exists()));
     }
 
     /// A second holder waits until the first lets go.

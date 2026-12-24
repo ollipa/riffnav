@@ -886,3 +886,232 @@ fn a_notice_goes_once_and_says_why_it_waits() {
         "{told}"
     );
 }
+
+impl Repo {
+    /// The overview's entry for `path`.
+    fn file(&self, view: &[&str], path: &str) -> Value {
+        let reply = self.json(&[&["overview"], view].concat());
+        let files = list(&reply["files"]).iter();
+        let mut found = files.filter(|f| f["path"] == path);
+        found
+            .next()
+            .unwrap_or_else(|| panic!("{path}: {reply}"))
+            .clone()
+    }
+
+    fn mark(&self, view: &[&str], how: &str, path: &str) {
+        let hash = self.file(view, path)["hash"].clone();
+        let args = [&["viewed", how, "--hash", hash.as_str().unwrap()], view];
+        self.json(&[&args.concat()[..], &["--", path]].concat());
+    }
+
+    /// The changed lines of `path` since it was viewed, each with its mark, checked
+    /// against what the overview says of them.
+    fn news(&self, view: &[&str], path: &str) -> Vec<String> {
+        let told = self.file(view, path);
+        let reply = self.json(&[&["files", "--since-viewed"], view, &["--", path]].concat());
+        let file = &reply["files"][0];
+        assert_eq!(file["sinceViewed"], told["sinceViewed"]);
+        assert_eq!((&file["rev"], &file["hash"]), (&told["rev"], &told["hash"]));
+        let lines = lines(file);
+        assert_eq!(file["rows"], lines.len());
+        let count = |kind: &str| lines.iter().filter(|l| l["kind"] == kind).count();
+        assert_eq!(told["sinceViewed"]["additions"], count("added"));
+        assert_eq!(told["sinceViewed"]["deletions"], count("removed"));
+        assert_eq!(told["sinceViewed"]["rows"], lines.len());
+        let changed = lines.iter().filter(|l| l["kind"] != "context");
+        let shown = changed.map(|l| match l["kind"].as_str() {
+            Some("added") => format!("+{}", l["text"].as_str().unwrap()),
+            _ => format!("-{}", l["text"].as_str().unwrap()),
+        });
+        shown.collect()
+    }
+
+    /// The texts kept for marks.
+    fn kept(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.0.join("state/riffnav/viewed")];
+        let mut found = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.parent().unwrap().extension().is_some() {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+}
+
+const ALL: [&str; 2] = ["--view", "all"];
+
+#[test]
+fn a_file_viewed_before_shows_only_what_is_new() {
+    let repo = two_hunks();
+    let edited = fs::read_to_string(repo.dir().join("src/a.rs")).unwrap();
+    assert!(repo.file(&[], "src/a.rs")["sinceViewed"].is_null());
+    repo.mark(&[], "--set", "src/a.rs");
+    assert!(
+        repo.file(&[], "src/a.rs")["sinceViewed"].is_null(),
+        "still viewed"
+    );
+    let reply = repo.json(&["files", "--since-viewed", "--", "src/a.rs", "no.rs"]);
+    assert_eq!(reply["files"][0]["noComparison"], true);
+    assert_eq!(reply["files"][1]["gone"], true);
+
+    // Never committed or staged, so nothing but the mark has the text.
+    repo.write("src/a.rs", &edited.replace("note 50\n", "note fifty\n"));
+    let news = repo.news(&[], "src/a.rs");
+    assert_eq!(news.len(), 2, "{news:?}");
+    assert!(news[0].ends_with("note 50") && news[1].ends_with("note fifty"));
+
+    // Numbered as the file is now, so the line can be commented on.
+    let file = &repo.json(&["files", "--since-viewed", "--", "src/a.rs"])["files"][0];
+    let added = lines(file)
+        .into_iter()
+        .find(|l| l["kind"] == "added")
+        .unwrap();
+    let (line, rev) = (added["new"].to_string(), file["rev"].as_str().unwrap());
+    let at = ["--side", "new", "--line", &line, "--rev", rev, "--body=x"];
+    repo.json(&[&["comment", "add"], &at[..], &["--", "src/a.rs"]].concat());
+    let near = [
+        "--since-viewed",
+        "--from",
+        "5",
+        "--to",
+        "50",
+        "--",
+        "src/a.rs",
+    ];
+    let near = repo.json(&[&["lines"], &near[..]].concat());
+    assert_eq!(near["rev"], rev);
+    assert_eq!(near["lines"][0]["kind"], "context", "seen already");
+    let found = repo.json(&["search", "--since-viewed", "--", "fifty"]);
+    assert_eq!(
+        (&found["total"], &found["files"][0]["rev"]),
+        (&1.into(), &rev.into())
+    );
+    let error = repo.error(&[
+        "files",
+        "--since-viewed",
+        "--commit",
+        "HEAD",
+        "--",
+        "src/a.rs",
+    ]);
+    assert_eq!(error["code"], "bad_request");
+
+    // Viewing it again moves the start, and unmarking it forgets.
+    repo.mark(&[], "--set", "src/a.rs");
+    assert_eq!(repo.kept().len(), 1);
+    repo.write("src/a.rs", &edited);
+    assert_eq!(
+        repo.file(&[], "src/a.rs")["viewed"],
+        true,
+        "back to one viewed"
+    );
+    repo.write("src/a.rs", &edited.replace("note 50\n", "note L\n"));
+    assert!(repo.news(&[], "src/a.rs")[0].ends_with("note fifty"));
+    repo.mark(&[], "--set", "src/a.rs");
+    repo.mark(&[], "--clear", "src/a.rs");
+    assert!(repo.file(&[], "src/a.rs")["sinceViewed"].is_null());
+    assert!(repo.kept().is_empty());
+}
+
+#[test]
+fn a_comparison_is_colored_from_the_top_of_the_file() {
+    let repo = Repo::new();
+    repo.commit_text("a.rs", "x\n");
+    let prose = "let it = \"be\";\n".repeat(30);
+    repo.write("a.rs", &format!("/*\n{prose}*/\n"));
+    repo.mark(&[], "--set", "a.rs");
+    repo.write("a.rs", &format!("/*\n{prose}let new = 1;\n*/\n"));
+    let reply = repo.json(&["files", "--since-viewed", "--", "a.rs"]);
+    let lines = lines(&reply["files"][0]);
+    let added = lines.iter().find(|l| l["kind"] == "added").unwrap();
+    assert_eq!(added["syntax"], serde_json::json!([[0, 12, "comment"]]));
+}
+
+impl Repo {
+    fn commit_text(&self, path: &str, text: &str) {
+        self.write(path, text);
+        self.commit("x");
+    }
+}
+
+/// Adding, deleting and bringing back a file, and what has no text to compare.
+#[test]
+fn files_that_come_and_go_are_compared_too() {
+    let repo = Repo::new();
+    repo.commit_text("old.txt", "one\ntwo\n");
+    repo.write("new.txt", "one\n");
+    repo.write("bin", "a\0b");
+    fs::remove_file(repo.dir().join("old.txt")).unwrap();
+    for path in ["new.txt", "bin", "old.txt"] {
+        repo.mark(&[], "--set", path);
+    }
+    repo.write("new.txt", "one\ntwo\n");
+    repo.write("bin", "a\0c");
+    repo.write("old.txt", "one\n2\n");
+    assert_eq!(repo.news(&[], "new.txt"), ["+two"]);
+    assert_eq!(repo.news(&[], "old.txt"), ["+one", "+2"]);
+    assert!(repo.file(&[], "bin")["sinceViewed"].is_null());
+    repo.mark(&[], "--set", "old.txt");
+    fs::remove_file(repo.dir().join("old.txt")).unwrap();
+    // The very change that was marked first.
+    assert_eq!(repo.file(&[], "old.txt")["viewed"], true);
+}
+
+#[test]
+fn what_a_rebase_brings_in_is_not_new() {
+    let repo = Repo::new();
+    let text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+    repo.commit_text("a.txt", &text);
+    repo.git(&["checkout", "-qb", "feat"]);
+    let mine = text.replace("line 20\n", "mine\n");
+    repo.commit_text("a.txt", &mine);
+    repo.mark(&ALL, "--set", "a.txt");
+
+    repo.git(&["checkout", "-q", "main"]);
+    repo.commit_text("a.txt", &format!("upstream\n{text}"));
+    repo.git(&["checkout", "-q", "feat"]);
+    repo.git(&["rebase", "-q", "main"]);
+    let file = repo.file(&ALL, "a.txt");
+    assert_eq!(file["viewed"], false, "its lines have moved");
+    assert_eq!(repo.news(&ALL, "a.txt"), [""; 0]);
+    repo.write("a.txt", &format!("upstream\n{mine}and more\n"));
+    assert_eq!(repo.news(&ALL, "a.txt"), ["+and more"]);
+}
+
+/// Going through a branch commit by commit adds up to having seen the branch.
+#[test]
+fn commits_viewed_in_order_count_in_the_branch_view() {
+    let repo = Repo::new();
+    repo.commit_text("a.txt", "1\n2\n3\n");
+    repo.git(&["checkout", "-qb", "feat"]);
+    for text in ["1\ntwo\n3\n", "1\ntwo\n3\n4\n"] {
+        repo.commit_text("a.txt", text);
+        repo.mark(&["--commit", "HEAD"], "--set", "a.txt");
+    }
+    assert_eq!(repo.news(&ALL, "a.txt"), [""; 0]);
+    repo.write("a.txt", "one\ntwo\n3\n4\n");
+    assert_eq!(repo.news(&ALL, "a.txt"), ["-1", "+one"]);
+    // Seen before a commit, and compared after it.
+    repo.mark(&["--view", "all-uncommitted"], "--set", "a.txt");
+    repo.commit("third");
+    assert_eq!(repo.news(&ALL, "a.txt"), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_user_can_read_what_a_mark_keeps() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = two_hunks();
+    repo.mark(&[], "--set", "src/a.rs");
+    let kept = repo.kept();
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&kept[0]), 0o600);
+    assert_eq!(mode(kept[0].parent().unwrap()), 0o700);
+}

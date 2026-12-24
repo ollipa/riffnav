@@ -3,8 +3,10 @@
 use super::prefetch::By;
 use super::{App, Direction, SYNC_FLUSH_GRACE};
 use crate::autodiff::{DiffSource, GitDiff};
+use crate::comment::content::BlobReader;
 use crate::forge::ReviewSync;
 use crate::review::ReviewStore;
+use crate::since::Seen;
 use crate::tree::RowKind;
 use crate::watch::StoreWatch;
 
@@ -83,7 +85,13 @@ impl App {
             return;
         };
         let path = self.files[idx].path().to_string();
-        let now_viewed = self.review.toggle(self.file_hashes[idx], &path);
+        let hash = self.file_hashes[idx];
+        let now_viewed = !self.review.is_viewed(hash);
+        let seen = now_viewed.then(|| {
+            let reader = self.blobs.get_or_insert_with(BlobReader::here);
+            Seen::of(&self.files[idx], &self.files, reader)
+        });
+        self.review.mark(hash, &path, now_viewed, seen.flatten());
         let progress = format!("{}/{}", self.viewed_count(), self.files.len());
         self.queue_sync(&path, now_viewed);
         self.set_status(if now_viewed {

@@ -7,6 +7,7 @@ use twox_hash::XxHash3_128;
 use unicode_width::UnicodeWidthChar;
 
 use super::comments::digest;
+use super::since::{self, Summary};
 use super::view::{Shown, View, hex, name, rev, viewed_hash};
 use super::{Failure, fail, syntax_skipped};
 use crate::autodiff::DiffSource;
@@ -76,6 +77,9 @@ struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     syntax_skipped: Option<&'static str>,
     viewed: bool,
+    /// What changed since it was last marked viewed, if it was and that's known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_viewed: Option<Summary>,
     comments: usize,
     hash: String,
     rev: String,
@@ -115,7 +119,10 @@ pub fn overview(
         let split = split.then(|| splits(&diff::rows(file), moves.file(at)));
         describe(file, split, config.tab_width)
     });
-    let files = files.into_iter().zip(&view.files).map(|(mut out, file)| {
+    let compared = since::compared(view, &review);
+    let files = files.into_iter().zip(&view.files).zip(compared);
+    let files = files.map(|((mut out, file), compared)| {
+        out.since_viewed = compared.map(|compared| compared.summary(config.tab_width));
         out.viewed = review.is_viewed(viewed_hash(file));
         out.comments = comments.count_for_file(file.path());
         out
@@ -186,6 +193,7 @@ fn describe(file: &FileDiff, split: Option<Vec<usize>>, tab: u8) -> File {
         header: Header::of(file),
         syntax_skipped: syntax_skipped(file),
         viewed: false,
+        since_viewed: None,
         comments: 0,
         hash: hex(viewed_hash(file)),
         rev: rev(file),
@@ -194,6 +202,22 @@ fn describe(file: &FileDiff, split: Option<Vec<usize>>, tab: u8) -> File {
         width,
         hunks,
     }
+}
+
+/// How many rows `file` has, and how wide the widest is.
+pub fn size(file: &FileDiff, tab: u8) -> (usize, usize) {
+    let (mut rows, mut width) = (0, 0);
+    let mut walk = RowWalk::default();
+    while let Some(row) = walk.next(&file.raw) {
+        if matches!(
+            row.kind,
+            RowKind::Context | RowKind::Added | RowKind::Removed
+        ) {
+            rows += 1;
+            width = width.max(columns(row.text, usize::from(tab.max(1))));
+        }
+    }
+    (rows, width)
 }
 
 /// How wide `text` is in a fixed-width font, where some characters take two columns.

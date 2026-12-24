@@ -5,9 +5,9 @@ needs a terminal and never opens a window.
 
 ```sh
 riffnav json [-C DIR] overview [VIEW] [--split] [--if-changed REV]
-riffnav json [-C DIR] files    [VIEW] [--no-syntax] [--copies] [--rows A..B] [--max-rows N] [--max-bytes N] -- PATH...
-riffnav json [-C DIR] lines    [VIEW] --from N --to N [--no-syntax] -- PATH
-riffnav json [-C DIR] search   [VIEW] [--max N] -- TEXT
+riffnav json [-C DIR] files    [VIEW] [--no-syntax] [--copies] [--rows A..B] [--max-rows N] [--max-bytes N] [--since-viewed] -- PATH...
+riffnav json [-C DIR] lines    [VIEW] --from N --to N [--no-syntax] [--max-bytes N] [--since-viewed] -- PATH
+riffnav json [-C DIR] search   [VIEW] [--max N] [--since-viewed] -- TEXT
 riffnav json [-C DIR] viewed   [VIEW] --set|--clear --hash HASH -- PATH
 riffnav json [-C DIR] comments [VIEW] [--if-changed REV]
 riffnav json [-C DIR] comments --unsent
@@ -50,6 +50,7 @@ A failure exits with 1 and says why:
 | `no_base` | The view needs a base branch and none was found |
 | `bad_revision` | `--commit` or `--base` names nothing |
 | `no_such_file` | The path isn't in the view |
+| `no_comparison` | `lines --since-viewed` of a file with nothing to compare with |
 | `no_text` | `lines` of a file that's deleted, binary or a submodule |
 | `changed` | The file, or the thread to delete, isn't as it was read. From `viewed`, `hash` is the file's hash now |
 | `bad_line` | The file has no such line to comment on |
@@ -84,7 +85,7 @@ A view with no changes is a reply with no files, not a failure.
 - **`hash`** is what viewed marks go by. It stays the same when only the context
   around the change differs.
 - **`rev`** of a file changes with anything in its diff. If it's the same in two
-  replies, so are the file's rows.
+  replies, so are the file's rows. With `--since-viewed`, go by `sinceViewed.rev`.
 
 Nothing is written to the repository or its index.
 
@@ -121,6 +122,8 @@ Nothing is written to the repository or its index.
 - `conflict`: *optional*, how a merge left the file, such as `deleted by them`.
 - `syntaxSkipped`: *optional*, `file-too-big` if the file's diff is over 500 kB. It
   has no syntax classes, but all its text.
+- `sinceViewed`: *optional*, what changed in the file since it was last marked viewed.
+  See [Since it was viewed](#since-it-was-viewed).
 - `comments` counts replies too.
 - `width` is the widest row in columns of a fixed-width font. Wide characters take
   two, and tabs go to the next multiple of `tabWidth`.
@@ -222,6 +225,53 @@ given. It's the mark `v` makes, and an open riffnav window shows it right away.
 Marks are kept per branch and go by the change, not by the view. A file marked in a
 commit is also marked in the branch's views if its change there is the same one.
 Marks made here aren't sent to GitHub, whatever `review_sync_github` says.
+
+### Since it was viewed
+
+A mark also keeps the file's text as it was, so that when the file changes, only what's
+new has to be read. `overview` then has this for the file:
+
+```json
+"viewed": false,
+"sinceViewed": {"at": 1765000000, "additions": 3, "deletions": 1, "rev": "a01b...",
+                "rows": 14, "width": 80}
+```
+
+`at` is when it was marked, and `rows` and `width` are the comparison's own.
+`additions` and `deletions` can both be 0: the change isn't the one marked, but nothing in
+it is new, as when a rebase only moved its lines, or only line endings differ.
+
+`files --since-viewed` gives the rows of that comparison, from the text then to the text
+now:
+
+- `path`, `hash` and `rev` are the file's own, so `viewed --set` and `comment add` take
+  them as always. `sinceViewed` is there too, and its `rev` is what changes with these rows.
+- `new` numbers are today's lines, so comments on the new side work. `old` numbers are
+  lines of the earlier text, which no comment can be put on. The `row` of a comment thread
+  is about the usual rows, not these.
+- `moved` only looks at what's new.
+- A file with no `sinceViewed` in the overview is `{"path": ..., "noComparison": true}`.
+
+`lines --since-viewed` opens the gaps between those hunks. It differs from plain `lines`
+in `kind` and `old`. `search --since-viewed` searches only those rows, and passes over files
+with no comparison.
+
+There's no comparison for a file that is still viewed or never was, was unmarked with
+`--clear` or `v`, or was marked by riffnav 1.3.0 or older. Nor is there for one that's
+binary, over 500 kB, a submodule, in conflict, renamed since it was marked, or renamed
+without an edit when it was. In `--commit` there is none at all, as a commit doesn't change,
+and `--since-viewed` is refused as `bad_request`.
+
+- **Which mark counts.** The latest one made in a view that starts from the same version
+  of the file, or else the latest one. A mark that goes on from where an earlier one
+  ended, such as on the next commit, counts as having seen both.
+- **Rebasing, or another base.** What the base branch changed in the file is left out.
+  Where it changed the very lines the branch had changed, or added lines right beside
+  them, the two can't be told apart, and its lines show as new. So they do if git no longer
+  has the old base.
+- **What's kept.** The text is in riffnav's state folder, readable only by the user. It's
+  deleted when the file is unmarked, when a later mark takes its place, and with the marks
+  after `review_retention_days`.
 
 ## `comments`
 

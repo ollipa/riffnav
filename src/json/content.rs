@@ -7,11 +7,12 @@ use std::ops::Range;
 
 use serde::Serialize;
 
-use super::view::{Shown, View, rev, viewed_hash};
-use super::{ClassSpan, class_spans, spans, syntax_skipped, view};
+use super::since::Summary;
+use super::view::{Shown, View};
+use super::{ClassSpan, class_spans, spans, syntax_skipped};
 use crate::comment::{Anchor, Side};
 use crate::diff::{self, FileDiff, Row, RowKind};
-use crate::render::{self, CopyIndex, Detail, Git, MAX_LINE_BYTES, MoveIndex};
+use crate::render::{self, CopyIndex, Detail, Git, MAX_LINE_BYTES, MoveIndex, OldSide};
 use crate::{parallel, search as text_search};
 
 /// What to give of the files asked for.
@@ -32,7 +33,15 @@ pub struct Files {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum File {
-    Gone { path: String, gone: bool },
+    Gone {
+        path: String,
+        gone: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    NoComparison {
+        path: String,
+        no_comparison: bool,
+    },
     Here(Box<Content>),
 }
 
@@ -42,6 +51,8 @@ struct Content {
     path: String,
     hash: String,
     rev: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_viewed: Option<Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,7 +184,11 @@ pub fn files(view: &View, paths: &[String], wanted: &Wanted) -> Files {
         let rows = diff::rows(file);
         let lines = numbered(&rows);
         let until = lines.get(end).copied().unwrap_or(rows.len());
-        let syntax = wanted.syntax.then_some(view.repo.as_path());
+        let old = match &view.since {
+            Some(since) => OldSide::Text(&since.files[at?].old),
+            None => OldSide::Repo(&view.repo),
+        };
+        let syntax = wanted.syntax.then_some(old);
         let detail = render::detail(file, &rows, moves.file(at?), syntax, until);
         Some((at?, rows, lines, detail))
     });
@@ -182,6 +197,12 @@ pub fn files(view: &View, paths: &[String], wanted: &Wanted) -> Files {
     let mut first = true;
     let files = asked.iter().zip(worked).map(|((path, _), worked)| {
         let Some((at, rows, lines, detail)) = worked else {
+            if view.lacks_comparison(path) {
+                return File::NoComparison {
+                    path: path.to_string(),
+                    no_comparison: true,
+                };
+            }
             return File::Gone {
                 path: path.to_string(),
                 gone: true,
@@ -273,10 +294,13 @@ impl Source<'_> {
             hunks.last_mut().expect("just made").lines.push(line);
             next += 1;
         }
+        let (hash, rev) = self.view.identity(self.at);
+        let since = self.view.since.as_ref();
         Content {
             path: file.path().to_string(),
-            hash: view::hex(viewed_hash(file)),
-            rev: rev(file),
+            hash,
+            rev,
+            since_viewed: since.map(|since| since.files[self.at].summary.clone()),
             language: self.detail.language,
             syntax_skipped: syntax_skipped(file),
             rows: self.lines.len(),
@@ -388,13 +412,13 @@ pub fn search(view: &View, query: &str, max: usize) -> Found {
     let total = found.iter().map(Vec::len).sum();
     let mut left = max;
     let mut files = Vec::new();
-    for (file, mut matches) in view.files.iter().zip(found) {
+    for (at, mut matches) in found.into_iter().enumerate() {
         matches.truncate(left);
         left -= matches.len();
         if !matches.is_empty() {
             files.push(FileHits {
-                path: file.path().to_string(),
-                rev: rev(file),
+                path: view.files[at].path().to_string(),
+                rev: view.identity(at).1,
                 matches,
             });
         }

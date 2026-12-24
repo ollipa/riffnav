@@ -8,6 +8,7 @@ mod comments;
 mod content;
 mod lines;
 mod overview;
+mod since;
 mod view;
 
 use std::path::Path;
@@ -15,10 +16,12 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::cli::{JsonArgs, JsonCmd, JsonCommentCmd};
+use crate::cli::{JsonArgs, JsonCmd, JsonCommentCmd, ViewArgs};
+use crate::comment::content::BlobReader;
 use crate::config::Config;
 use crate::diff::FileDiff;
 use crate::review::ReviewStore;
+use crate::since::Seen;
 use view::View;
 
 const SCHEMA: u32 = 1;
@@ -113,6 +116,13 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
     let Some(repo) = crate::git::toplevel(Path::new(".")) else {
         return fail("not_a_repo", "not inside a git work tree");
     };
+    let load = |view: ViewArgs, since_viewed: bool| {
+        let view = View::load(view, &config, repo.clone())?;
+        match since_viewed {
+            true => view.since_viewed(&config),
+            false => Ok(view),
+        }
+    };
     Ok(match args.command {
         JsonCmd::Overview {
             view,
@@ -124,6 +134,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
         }
         JsonCmd::Files {
             view,
+            since_viewed,
             no_syntax,
             copies,
             rows,
@@ -134,7 +145,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             if rows.is_some() && paths.len() != 1 {
                 return fail("bad_request", "--rows takes a single path");
             }
-            let view = View::load(view, &config, repo)?;
+            let view = load(view, since_viewed)?;
             let wanted = content::Wanted {
                 syntax: !no_syntax,
                 copies,
@@ -146,13 +157,14 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
         }
         JsonCmd::Lines {
             view,
+            since_viewed,
             from,
             to,
             max_bytes,
             no_syntax,
             path,
         } => {
-            let view = View::load(view, &config, repo)?;
+            let view = load(view, since_viewed)?;
             print(lines::lines(
                 &view,
                 &path,
@@ -161,8 +173,13 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
                 !no_syntax,
             )?)
         }
-        JsonCmd::Search { view, max, query } => {
-            let view = View::load(view, &config, repo)?;
+        JsonCmd::Search {
+            view,
+            since_viewed,
+            max,
+            query,
+        } => {
+            let view = load(view, since_viewed)?;
             print(content::search(&view, &query, max))
         }
         JsonCmd::Comments {
@@ -223,11 +240,17 @@ fn viewed<'a>(
             hash: now.first().copied().map(view::hex),
         });
     };
-    let mut store = ReviewStore::open(config.review_retention_days);
+    // This may be all that ever marks files here, so it sweeps up as a window does.
+    let mut store = ReviewStore::load(config.review_retention_days);
     if store.path().is_none() {
         return fail("store_failed", "no state directory to keep marks in");
     }
-    match store.set(key, path, set) {
+    let file = files.iter().find(|f| view::viewed_hash(f) == key);
+    let seen = file.filter(|_| set).and_then(|file| {
+        let mut reader = BlobReader::new(Some(view.repo.clone()));
+        Seen::of(file, &view.files, &mut reader)
+    });
+    match store.set(key, path, set, seen) {
         Ok(()) => Ok(Viewed {
             path,
             hash,
