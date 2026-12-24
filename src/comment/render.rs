@@ -182,16 +182,25 @@ fn block(
             format!(" · {}", ago(now, c.created)),
             Style::new().fg(palette.meta),
         ));
-        header.push(Span::styled(
-            format!("  #{}", c.id),
-            Style::new().fg(palette.meta).add_modifier(Modifier::DIM),
-        ));
         // A reply sits where its thread does, so only a thread's first note
         // speaks for the code under it.
         let starts_thread = c
             .reply_to
             .as_ref()
             .is_none_or(|p| !comments.iter().any(|o| &o.id == p));
+        if starts_thread && c.start_line.is_some() {
+            header.push(Span::styled(
+                format!(" · lines {}", c.lines()),
+                Style::new().fg(palette.meta),
+            ));
+        }
+        if c.edited.is_some() {
+            header.push(Span::styled(" · edited", Style::new().fg(palette.meta)));
+        }
+        header.push(Span::styled(
+            format!("  #{}", c.id),
+            Style::new().fg(palette.meta).add_modifier(Modifier::DIM),
+        ));
         let flag = if !starts_thread {
             None
         } else if c.outdated {
@@ -506,6 +515,34 @@ mod tests {
         "    2⋮    2│second;",
         "    3⋮    3│third;",
     ];
+
+    /// Two ranges can end on the same line, and share a box, so each says its own.
+    #[test]
+    fn a_comment_on_several_lines_says_which() {
+        let (mut text, mut map) = render(DIFF);
+        let mut store = store_with(&[(3, "me", "all of it"), (3, "me", "the end")]);
+        let ids: Vec<String> = store.all().iter().map(|c| c.id.clone()).collect();
+        store.edit(&ids[0], |c| c.start_line = Some(1));
+        store.edit(&ids[1], |c| c.start_line = Some(2));
+        let card = Card {
+            file: "f",
+            me: "me",
+            width: 60,
+            diff_hash: 0,
+            theme: DiffTheme::GitHubDark,
+        };
+        let blocks = splice(&mut text, &mut map, &store.threads("f"), &card);
+        assert_eq!(
+            (blocks.len(), blocks[0].start),
+            (1, 3),
+            "under the last line"
+        );
+        let out = text_of(&text.lines).join("\n");
+        assert!(
+            out.contains("lines 1-3") && out.contains("lines 2-3"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn block_lands_directly_under_its_anchor() {

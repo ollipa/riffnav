@@ -25,16 +25,12 @@ impl App {
     /// Load inline comments for the current repo+branch and start watching the
     /// file for notes written elsewhere. Outside a git repo the store stays
     /// session-only and there's nothing to watch, but the keys still work.
-    pub fn enable_comments(&mut self, show: bool, retention_days: u64, author: Option<&str>) {
+    pub fn enable_comments(&mut self, show: bool, retention_days: u64, author: String) {
         self.comments_on = show;
         if !show {
             return;
         }
-        self.comment_author = author
-            .map(str::to_string)
-            .or_else(|| std::env::var("USER").ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "me".to_string());
+        self.comment_author = author;
         self.comments = CommentStore::load(retention_days);
         self.comment_watch = self.comments.path().and_then(StoreWatch::new);
         self.publish_session();

@@ -79,6 +79,7 @@ struct Batch {
 struct Resolved {
     file: String,
     side: Side,
+    start_line: Option<u32>,
     line: u32,
     /// `None` only when inherited from a parent that has none (hand-edited).
     diff_hash: Option<String>,
@@ -117,6 +118,9 @@ fn add(args: AddArgs) -> Result<()> {
             args.reply_to.as_deref(),
             "comment add",
         )?;
+        if let Some(parent) = &args.reply_to {
+            store.answered(parent);
+        }
         let comment = build(&resolved, body, args.author, args.reply_to);
         let id = store.add(stamped(current.as_ref(), store, comment));
         Ok((id, resolved))
@@ -241,6 +245,9 @@ fn apply(stdin: bool) -> Result<()> {
             .into_iter()
             .zip(batch.comments)
             .map(|(r, item)| {
+                if let Some(parent) = &item.reply_to {
+                    store.answered(parent);
+                }
                 let comment = build(&r, item.body, item.author, item.reply_to);
                 let id = store.add(stamped(current.as_ref(), store, comment));
                 (id, r)
@@ -286,11 +293,12 @@ fn list(file: Option<String>, author: Option<String>, json: bool) -> Result<()> 
             }
         }
         let outdated = if root.outdated { " (outdated)" } else { "" };
+        let edited = if c.edited.is_some() { " (edited)" } else { "" };
         say!(
-            "#{}  {}:{} ({}){outdated}{reply}  — {}",
+            "#{}  {}:{} ({}){outdated}{edited}{reply}  — {}",
             c.id,
             shown(&root.file),
-            root.line,
+            root.lines(),
             root.side.as_str(),
             c.author
         )?;
@@ -434,6 +442,7 @@ fn anchor(
     Ok(Resolved {
         file: root.file.clone(),
         side: root.side,
+        start_line: root.start_line,
         line: root.line,
         // The thread's hash, not the file's current one: a reply stamped with a
         // fresher hash would render current under a parent marked stale, which
@@ -481,6 +490,7 @@ fn resolve(
     Ok(Resolved {
         file: entry.path.clone(),
         side,
+        start_line: None,
         line,
         diff_hash: Some(entry.diff_hash.clone()),
         snapshot: None,
@@ -518,6 +528,7 @@ fn build(r: &Resolved, body: String, author: Option<String>, reply_to: Option<St
         id: String::new(),
         file: r.file.clone(),
         side: r.side,
+        start_line: r.start_line,
         line: r.line,
         body: body.trim().to_string(),
         author: author.unwrap_or_else(default_author),
@@ -527,6 +538,7 @@ fn build(r: &Resolved, body: String, author: Option<String>, reply_to: Option<St
         snapshot: r.snapshot.clone(),
         code: r.code.clone(),
         outdated: r.outdated,
+        edited: None,
     }
 }
 

@@ -1,24 +1,20 @@
 //! The `S` key: tell the agent in this herdr tab about the person's new comments.
 //!
-//! Comments written here collect quietly. `S` sends one notice for all of them,
-//! to the one agent in the tab or the one picked from several, and remembers the
-//! pick. A busy agent's notice waits in the background until it's free; the ids
-//! only count as sent once it has gone.
-
-use std::collections::HashSet;
+//! Comments collect quietly, in this window or elsewhere, and are still there when
+//! riffnav is next opened (see [`crate::comment::unsent`]). `S` sends one notice for
+//! all of them, to the one agent in the tab or the one picked from several, and
+//! remembers the pick. A busy agent's notice waits in the background until it's free;
+//! the comments only count as sent once it has gone.
 
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::App;
+use crate::comment::unsent::plural;
 use crate::herdr::{Agent, Delivery, Herdr, Notice, Progress};
 
 /// The person's comments on their way to an agent.
 #[derive(Default)]
 pub(super) struct Outbox {
-    /// Ids of the comments and replies written in this window, oldest first.
-    /// Whatever was on disk before, or came from an agent, is never news.
-    written: Vec<String>,
-    sent: HashSet<String>,
     /// The agent's terminal picked for this session.
     chosen: Option<String>,
     picker: Option<AgentPicker>,
@@ -56,21 +52,15 @@ impl App {
         self.outbox.delivery = None;
     }
 
-    /// Note a comment written in this window, as news for the agent.
-    pub(super) fn record_written(&mut self, id: String) {
-        self.outbox.written.push(id);
-    }
-
     /// The person's comments the agent hasn't been told about, and that aren't
-    /// already on their way. A comment deleted before it went is left out.
+    /// already on their way.
     fn unsent_ids(&self) -> Vec<String> {
         let queued = self.outbox.delivery.as_ref().map(|d| &d.notice.ids);
-        self.outbox
-            .written
+        self.comments
+            .unsent()
             .iter()
-            .filter(|id| !self.outbox.sent.contains(*id))
+            .map(|u| &u.id)
             .filter(|id| !queued.is_some_and(|q| q.contains(id)))
-            .filter(|id| self.comments.get(id).is_some())
             .cloned()
             .collect()
     }
@@ -165,12 +155,14 @@ impl App {
     }
 
     fn start_delivery(&mut self, agent: Agent) {
-        let ids = self.unsent_ids();
+        let Some(mailbox) = self.comments.mailbox() else {
+            return;
+        };
         let notice = Notice {
-            text: notice_text(ids.len(), self.comments.repo(), self.comments.branch()),
             terminal: agent.terminal.clone(),
             label: agent.label.clone(),
-            ids,
+            ids: self.unsent_ids(),
+            mailbox,
         };
         let Some(herdr) = &self.herdr else { return };
         match herdr.deliver(notice) {
@@ -210,12 +202,16 @@ impl App {
             return;
         };
         self.outbox.waiting_on = None;
-        let n = delivery.notice.ids.len();
+        // The list on disk says what went; the watcher may be slower to notice.
+        self.reload_comments();
+        self.follow_code(false);
         let msg = match progress {
             Progress::Waiting(_) => unreachable!("handled above"),
-            Progress::Sent => {
-                self.outbox.sent.extend(delivery.notice.ids.iter().cloned());
+            Progress::Sent(n) => {
                 format!("✉ Sent {n} {} to {label}", plural(n, "comment", "comments"))
+            }
+            Progress::Nothing => {
+                "Nothing left to send: an agent knows about these comments already".to_string()
             }
             Progress::Gone => {
                 if self.outbox.chosen.as_ref() == Some(&delivery.notice.terminal) {
@@ -227,27 +223,6 @@ impl App {
         };
         self.set_status(msg);
     }
-}
-
-fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
-    if n == 1 { one } else { many }
-}
-
-/// The one line typed into the agent's terminal. It reads as if the person
-/// typed it, so it says who it's from and what it's about, and where: the agent
-/// may be in another worktree or on another branch.
-fn notice_text(n: usize, repo: &str, branch: &str) -> String {
-    let what = plural(n, "comment", "comments");
-    let them = plural(n, "it", "them");
-    let branch = match branch {
-        "(detached)" => "detached HEAD".to_string(),
-        branch => format!("branch {branch}"),
-    };
-    format!(
-        "[riffnav] The user left {n} new review {what} for you in {repo} ({branch}). \
-         Read {them} with `riffnav comment list` from that folder. \
-         If riffnav's comment commands aren't in your context, `riffnav skill` explains them."
-    )
 }
 
 #[cfg(test)]
@@ -274,20 +249,9 @@ mod tests {
     use super::*;
     use crate::app::test_support::{app_with, file};
     use crate::comment::testing::note;
+    use crate::comment::unsent::Claim;
     use crate::comment::{Comment, CommentStore};
-
-    #[test]
-    fn notice_says_who_what_and_where() {
-        assert_eq!(
-            notice_text(2, "/src/app", "main"),
-            "[riffnav] The user left 2 new review comments for you in /src/app (branch main). \
-             Read them with `riffnav comment list` from that folder. \
-             If riffnav's comment commands aren't in your context, `riffnav skill` explains them."
-        );
-        let one = notice_text(1, "/r", "(detached)");
-        assert!(one.contains("1 new review comment for you in /r (detached HEAD). Read it "));
-        assert!(!one.contains('\n'), "one line, so it goes as one message");
-    }
+    use crate::testing::TempDir;
 
     fn agent(terminal: &str, status: Option<&str>) -> Agent {
         Agent {
@@ -297,40 +261,55 @@ mod tests {
         }
     }
 
-    /// An app with two comments written here and one from an agent.
-    fn app_with_comments() -> (App, Vec<String>) {
-        let mut app = app_with(vec![file("a.rs")]);
-        let mut store = CommentStore::disabled();
-        let mut ids = Vec::new();
-        for line in [1, 2] {
-            ids.push(store.add(Comment {
-                author: "tester".into(),
-                ..note("a.rs", line, "mine")
-            }));
-        }
-        store.add(Comment {
-            author: "claude".into(),
-            ..note("a.rs", 3, "theirs")
+    /// An app with two comments by the person and one from an agent.
+    fn app_with_comments() -> (App, Vec<String>, TempDir) {
+        let dir = TempDir::new("app-notify");
+        let path = dir.join("comments").join("scope.json");
+        let mut store = CommentStore::with_path(path);
+        let ids = store.update(|store| {
+            store.add(Comment {
+                author: "claude".into(),
+                ..note("a.rs", 3, "theirs")
+            });
+            [1, 2].map(|line| store.add_own(note("a.rs", line, "mine")))
         });
+        let mut app = app_with(vec![file("a.rs")]);
         app.install_comments_for_test(store);
-        for id in &ids {
-            app.record_written(id.clone());
-        }
-        (app, ids)
+        (app, ids.unwrap().to_vec(), dir)
     }
 
-    fn notice(ids: &[String]) -> Notice {
+    fn notice(app: &App, ids: &[String]) -> Notice {
         Notice {
             terminal: "t2".into(),
             label: "review".into(),
-            text: String::new(),
             ids: ids.to_vec(),
+            mailbox: app.comments.mailbox().unwrap(),
         }
     }
 
+    /// Have the notice for `ids` go, as the thread sending it does.
+    fn send(app: &App, ids: &[String]) {
+        match app.comments.mailbox().unwrap().claim(Some(ids)).unwrap() {
+            Claim::Ready(letter) => letter.sent().unwrap(),
+            _ => panic!("nothing to send"),
+        }
+    }
+
+    /// Closing the window used to forget which comments the agent hadn't heard of.
     #[test]
-    fn only_comments_written_here_and_still_there_are_unsent() {
-        let (mut app, ids) = app_with_comments();
+    fn unsent_comments_are_still_unsent_in_the_next_window() {
+        let (app, ids, dir) = app_with_comments();
+        drop(app);
+        let mut store = CommentStore::with_path(dir.join("comments").join("scope.json"));
+        store.reload();
+        let mut app = app_with(vec![file("a.rs")]);
+        app.install_comments_for_test(store);
+        assert_eq!(app.unsent_ids(), ids);
+    }
+
+    #[test]
+    fn only_the_persons_comments_still_there_are_unsent() {
+        let (mut app, ids, _dir) = app_with_comments();
         assert_eq!(app.unsent_ids(), ids);
         app.comments.remove(&ids[0]);
         assert_eq!(app.unsent_ids(), [ids[1].clone()]);
@@ -338,8 +317,8 @@ mod tests {
 
     #[test]
     fn a_notice_marks_its_comments_sent_only_once_it_goes() {
-        let (mut app, ids) = app_with_comments();
-        let (delivery, progress) = Delivery::fake(notice(&ids[..1]));
+        let (mut app, ids, _dir) = app_with_comments();
+        let (delivery, progress) = Delivery::fake(notice(&app, &ids[..1]));
         app.queue(delivery, &agent("t2", Some("blocked")));
         assert_eq!(app.unsent_ids(), [ids[1].clone()], "queued isn't unsent");
         assert_eq!(
@@ -356,7 +335,8 @@ mod tests {
             Some("✉ 1 queued for review (draft in prompt)")
         );
 
-        progress.send(Progress::Sent).unwrap();
+        send(&app, &ids[..1]);
+        progress.send(Progress::Sent(1)).unwrap();
         app.drain_delivery();
         assert!(!app.sending());
         assert_eq!(app.status.as_deref(), Some("✉ Sent 1 comment to review"));
@@ -366,8 +346,8 @@ mod tests {
 
     #[test]
     fn a_failed_notice_leaves_its_comments_unsent() {
-        let (mut app, ids) = app_with_comments();
-        let (delivery, progress) = Delivery::fake(notice(&ids));
+        let (mut app, ids, _dir) = app_with_comments();
+        let (delivery, progress) = Delivery::fake(notice(&app, &ids));
         app.queue(delivery, &agent("t2", None));
         progress.send(Progress::Failed("boom".into())).unwrap();
         app.drain_delivery();
@@ -381,8 +361,8 @@ mod tests {
 
     #[test]
     fn a_gone_agent_is_forgotten() {
-        let (mut app, ids) = app_with_comments();
-        let (delivery, progress) = Delivery::fake(notice(&ids));
+        let (mut app, ids, _dir) = app_with_comments();
+        let (delivery, progress) = Delivery::fake(notice(&app, &ids));
         app.queue(delivery, &agent("t2", None));
         progress.send(Progress::Gone).unwrap();
         app.drain_delivery();
@@ -392,8 +372,8 @@ mod tests {
 
     #[test]
     fn a_dead_delivery_thread_reads_as_failed() {
-        let (mut app, ids) = app_with_comments();
-        let (delivery, progress) = Delivery::fake(notice(&ids));
+        let (mut app, ids, _dir) = app_with_comments();
+        let (delivery, progress) = Delivery::fake(notice(&app, &ids));
         app.queue(delivery, &agent("t2", None));
         drop(progress);
         app.drain_delivery();
@@ -403,7 +383,7 @@ mod tests {
 
     #[test]
     fn outside_the_app_s_says_what_it_needs() {
-        let (mut app, _) = app_with_comments();
+        let (mut app, _, _dir) = app_with_comments();
         app.press_for_test(KeyCode::Char('S'), false);
         assert_eq!(
             app.status.as_deref(),
@@ -414,7 +394,7 @@ mod tests {
 
     #[test]
     fn the_picker_walks_the_agents_and_backs_out() {
-        let (mut app, _) = app_with_comments();
+        let (mut app, _, _dir) = app_with_comments();
         app.outbox.picker = Some(AgentPicker {
             agents: vec![agent("t2", None), agent("t3", None)],
             selected: 0,

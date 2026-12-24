@@ -125,7 +125,7 @@ fn is_line(row: &Row) -> bool {
 }
 
 /// Where in `rows` each line of code is.
-fn numbered(rows: &[Row]) -> Vec<usize> {
+pub fn numbered(rows: &[Row]) -> Vec<usize> {
     let lines = rows.iter().enumerate().filter(|(_, row)| is_line(row));
     lines.map(|(at, _)| at).collect()
 }

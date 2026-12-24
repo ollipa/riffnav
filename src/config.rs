@@ -107,6 +107,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The name comments written by the person get.
+    pub fn author(&self) -> String {
+        self.comment_author
+            .clone()
+            .or_else(|| std::env::var("USER").ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "me".to_string())
+    }
+
     /// Load config from `explicit` if given, otherwise the default XDG location.
     /// A missing *default* file is fine (use built-in defaults); a missing
     /// *explicit* file the user asked for is an error.

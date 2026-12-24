@@ -47,6 +47,8 @@ impl Text {
 pub struct Snapshots {
     /// `None` keeps them in memory only.
     dir: Option<PathBuf>,
+    /// Whether to leave the directory as it is.
+    look: bool,
     /// Read or written by this process, by key. `None` when there's no such file.
     known: RefCell<HashMap<String, Option<Rc<str>>>>,
 }
@@ -55,13 +57,20 @@ impl Snapshots {
     pub fn at(dir: PathBuf) -> Self {
         Self {
             dir: Some(dir),
+            look: false,
             known: RefCell::default(),
         }
+    }
+
+    /// Stop writing to disk. What's saved from here on is only remembered.
+    pub fn only_look(&mut self) {
+        self.look = true;
     }
 
     pub fn memory() -> Self {
         Self {
             dir: None,
+            look: false,
             known: RefCell::default(),
         }
     }
@@ -71,7 +80,7 @@ impl Snapshots {
     pub fn save(&self, text: &Text) {
         // Checked on disk even when known: another process's sweep may have
         // taken it since, while nothing here referred to it.
-        if let Some(dir) = &self.dir {
+        if let Some(dir) = self.dir.as_ref().filter(|_| !self.look) {
             let path = dir.join(&text.key);
             if !path.exists() {
                 state::write_atomic(&path, text.text.as_bytes());

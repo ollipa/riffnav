@@ -8,6 +8,7 @@ pub fn note(file: &str, line: u32, body: &str) -> Comment {
         id: String::new(),
         file: file.to_string(),
         side: Side::New,
+        start_line: None,
         line,
         body: body.to_string(),
         author: "tester".to_string(),
@@ -17,5 +18,6 @@ pub fn note(file: &str, line: u32, body: &str) -> Comment {
         snapshot: None,
         code: None,
         outdated: false,
+        edited: None,
     }
 }

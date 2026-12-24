@@ -34,14 +34,7 @@ pub fn lines(
     let Some(file) = files.into_iter().find(|f| f.new_path.is_some()) else {
         return fail("no_text", format!("{path} is deleted in this view"));
     };
-    let Some(bytes) = read(view, path) else {
-        return fail("no_text", format!("{path} can't be read as a file"));
-    };
-    if bytes.iter().take(8000).any(|&byte| byte == 0) {
-        return fail("no_text", format!("{path} is binary"));
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let text = diff::strip_ansi(&text);
+    let text = new_side(view, file)?;
     let all: Vec<&str> = text.lines().collect();
 
     let rows = diff::rows(file);
@@ -86,6 +79,19 @@ pub fn lines(
         total: all.len(),
         lines: lines.collect(),
     })
+}
+
+/// The text of `file` as the new side of the view has it.
+pub fn new_side(view: &View, file: &FileDiff) -> Result<String, Failure> {
+    let path = file.path();
+    let Some(bytes) = read(view, path) else {
+        return fail("no_text", format!("{path} can't be read as a file"));
+    };
+    if bytes.iter().take(8000).any(|&byte| byte == 0) {
+        return fail("no_text", format!("{path} is binary"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(diff::strip_ansi(&text).into_owned())
 }
 
 /// The file at `path` as the new side of the view has it.

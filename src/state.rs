@@ -109,13 +109,7 @@ pub fn sweep(dir: &Path, retention: u64, keep: &Path) {
 /// The lock file sits beside the repo directories, never in one, so [`sweep`],
 /// which only looks inside them, can't delete a lock someone holds.
 pub fn lock(dir: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".lock"))
-        .ok()?;
+    let file = lock_file(dir).ok()?;
     let deadline = std::time::Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {
@@ -125,6 +119,25 @@ pub fn lock(dir: &Path) -> Option<std::fs::File> {
             }
             Err(_) => return None,
         }
+    }
+}
+
+fn lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+}
+
+/// [`lock`], without waiting: `None` if someone else holds it.
+pub fn try_lock(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = lock_file(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 

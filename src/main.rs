@@ -213,7 +213,7 @@ fn run() -> Result<()> {
     app.enable_comments(
         config.show_comments,
         config.comment_retention_days,
-        config.comment_author.as_deref(),
+        config.author(),
     );
     let result = app.run();
     // Everything that matters is saved, and the process is about to give the memory

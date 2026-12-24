@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::autodiff::DiffSource;
+use crate::comment::Side;
 use crate::diff::FileDiff;
 use crate::diff::path::shown;
 
@@ -180,7 +181,7 @@ pub struct JsonArgs {
 
 /// What a `riffnav json` command looks at. With neither a view nor a commit, it's
 /// what `riffnav diff` would show.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct ViewArgs {
     /// One of riffnav's views of the branch [default: as `riffnav diff` picks]
     #[arg(long, value_name = "VIEW")]
@@ -257,6 +258,28 @@ pub enum JsonCmd {
         #[arg(last = true, required = true, value_name = "TEXT")]
         query: String,
     },
+    /// The review comments, where their code is now
+    Comments {
+        #[command(flatten)]
+        view: ViewArgs,
+        /// Just count what no agent has been told about, which needs no diff
+        #[arg(long, conflicts_with_all = ["view", "commit", "base", "if_changed"])]
+        unsent: bool,
+        /// Answer just `same` if the reply's `rev` would be this one
+        #[arg(long, value_name = "REV")]
+        if_changed: Option<String>,
+    },
+    /// Write, edit or delete a comment as the person
+    #[command(subcommand)]
+    Comment(JsonCommentCmd),
+    /// Tell the agent in a herdr terminal about the unsent comments, as `S` does
+    ///
+    /// Tries once. If it's a bad time, the reply says why and nothing is typed.
+    Notify {
+        /// The terminal, as `hc` names it
+        #[arg(long, value_name = "ID")]
+        terminal: String,
+    },
     /// Mark a file viewed or not, if its change is still the one seen
     #[command(group = clap::ArgGroup::new("mark").required(true))]
     Viewed {
@@ -275,6 +298,66 @@ pub enum JsonCmd {
         #[arg(last = true, required = true, value_name = "PATH")]
         path: String,
     },
+}
+
+/// `riffnav json comment add`: a comment by the person.
+#[derive(Args, Debug)]
+pub struct AddCommentArgs {
+    #[command(flatten)]
+    pub view: ViewArgs,
+    /// The side of the diff the lines are numbered on
+    #[arg(long)]
+    pub side: Side,
+    /// The line it's on, or the last of several
+    #[arg(long, value_name = "N", value_parser = line_number)]
+    pub line: u32,
+    /// The first line, if it's on several
+    #[arg(long, value_name = "N", value_parser = line_number)]
+    pub start_line: Option<u32>,
+    /// The file's `rev`; fails if that isn't its diff any more
+    #[arg(long, value_name = "REV")]
+    pub rev: Option<String>,
+    /// The text. Written as `--body=TEXT`, it can start with a dash
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub body: String,
+    /// The path as the overview names it, after `--`
+    #[arg(last = true, required = true, value_name = "PATH")]
+    pub path: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JsonCommentCmd {
+    /// Comment on a line, or on several
+    Add(AddCommentArgs),
+    /// Answer a comment
+    Reply {
+        #[arg(long, value_name = "ID")]
+        to: String,
+        /// The text. Written as `--body=TEXT`, it can start with a dash
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        body: String,
+    },
+    /// Change the text of one of the person's comments
+    Edit {
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// The text. Written as `--body=TEXT`, it can start with a dash
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        body: String,
+    },
+    /// Delete a comment and the replies beneath it
+    Rm {
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// How many replies are known of; fails if there are more
+        #[arg(long, value_name = "N")]
+        replies: Option<usize>,
+    },
+}
+
+fn line_number(text: &str) -> Result<u32, String> {
+    let number = text.parse().ok().filter(|n| *n > 0);
+    number.ok_or_else(|| "expected a line number, from 1 up".to_string())
 }
 
 fn row_range(text: &str) -> Result<std::ops::Range<usize>, String> {

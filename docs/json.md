@@ -9,6 +9,13 @@ riffnav json [-C DIR] files    [VIEW] [--no-syntax] [--copies] [--rows A..B] [--
 riffnav json [-C DIR] lines    [VIEW] --from N --to N [--no-syntax] -- PATH
 riffnav json [-C DIR] search   [VIEW] [--max N] -- TEXT
 riffnav json [-C DIR] viewed   [VIEW] --set|--clear --hash HASH -- PATH
+riffnav json [-C DIR] comments [VIEW] [--if-changed REV]
+riffnav json [-C DIR] comments --unsent
+riffnav json [-C DIR] comment add   [VIEW] --side new|old --line N [--start-line N] [--rev REV] --body=TEXT -- PATH
+riffnav json [-C DIR] comment reply --to ID --body=TEXT
+riffnav json [-C DIR] comment edit  --id ID --body=TEXT
+riffnav json [-C DIR] comment rm    --id ID [--replies N]
+riffnav json [-C DIR] notify --terminal ID
 ```
 
 `VIEW` is `--view all|all-uncommitted|staged|unstaged|vs-base`, with an optional
@@ -44,9 +51,13 @@ A failure exits with 1 and says why:
 | `bad_revision` | `--commit` or `--base` names nothing |
 | `no_such_file` | The path isn't in the view |
 | `no_text` | `lines` of a file that's deleted, binary or a submodule |
-| `changed` | The file isn't the one that was read. From `viewed`, `hash` is its hash now |
+| `changed` | The file, or the thread to delete, isn't as it was read. From `viewed`, `hash` is the file's hash now |
+| `bad_line` | The file has no such line to comment on |
+| `no_such_comment` | No comment has that id |
+| `not_yours` | `comment edit` of a comment by someone else |
+| `not_sent` | `notify` failed; `message` says why. The comments stay unsent |
 | `git_failed` | git failed; `message` is what it said |
-| `store_failed` | The mark couldn't be saved |
+| `store_failed` | The mark or comment couldn't be saved |
 | `bad_config` | The user's config file has a mistake in it |
 | `bad_request` | Options that don't go together |
 
@@ -94,7 +105,7 @@ Nothing is written to the repository or its index.
 ```
 
 - `rev` covers the whole reply: the files, their marks and comment counts, the
-  branch and its commits. With `--if-changed REV`, a reply that would have that `rev`
+  branch and its commits. It also changes when a comment's text does. With `--if-changed REV`, a reply that would have that `rev`
   is just `{"same": true, "rev": ...}`. It takes as long to work out.
 - `branch` is `null` on a detached HEAD, and `base` when no base was found.
 - `view` is `{"kind": "commit", "commit": "<full id>"}` for a commit. A merge shows
@@ -208,3 +219,87 @@ given. It's the mark `v` makes, and an open riffnav window shows it right away.
 Marks are kept per branch and go by the change, not by the view. A file marked in a
 commit is also marked in the branch's views if its change there is the same one.
 Marks made here aren't sent to GitHub, whatever `review_sync_github` says.
+
+## `comments`
+
+The branch's review comments, each at the line its code is on now.
+
+```json
+{"rev": "91ab...", "view": {"kind": "vs-base"}, "unsent": 1,
+ "watch": "/home/u/.local/state/riffnav/comments",
+ "threads": [
+   {"path": "src/b.ts", "side": "new", "startLine": 12, "line": 18,
+    "startRow": 4, "row": 10, "outdated": false,
+    "comments": [
+      {"id": "a3f1c2", "author": "olli", "mine": true, "created": 1765000000,
+       "unsent": true, "body": "Why?"},
+      {"id": "b7e0d9", "author": "claude", "mine": false, "created": 1765000100,
+       "replyTo": "a3f1c2", "body": "Because."}]}]}
+```
+
+- A thread hangs under `line`, the last line it's about. `startLine` is only there if
+  it's about several, all numbered on the same `side`.
+- `row` and `startRow` are those lines' rows in the view, and are missing if the
+  view's diff doesn't show them. A thread is listed even if its file isn't in the
+  view; those come last.
+- `outdated`: the code was rewritten or deleted since, and the thread is on what took
+  its place, or the nearest line left. `stale` (*optional*): the file's change isn't
+  the one the comment was written on, and the comment couldn't be followed. In a
+  commit, comments don't follow their code at all.
+- `comments` start with the one the others answer. `replyTo` can also name a reply.
+- `mine`: the author has the user's name. An agent that doesn't sign its comments is
+  taken for the user.
+- `edited` (*optional*): when it was last edited after an agent was told of it.
+- `unsent` of a comment (*optional*): no agent has been told about it yet, or about
+  its latest text. `unsent` of the reply counts them for the whole branch.
+- With `--if-changed REV`, a reply that would have that `rev` is just
+  `{"same": true, "rev": ...}`.
+
+`comments --unsent` gives only `unsent` and `watch`, and needs no diff.
+
+**Noticing changes.** `watch` is a folder that changes when any repository's comments
+do. Watch it with everything under it: files in it are replaced and deleted as
+comments are saved. Use it only as a sign to ask again, as what's in the files can
+change with any version. An edit to the code can move comments without a change there.
+
+## `comment`
+
+Writes as the user: with their name, and for an agent to be told about. Agents use
+`riffnav comment` instead.
+
+`add`, `reply` and `edit` answer with the comment as `comments` has it:
+
+```json
+{"comment": {"id": "a3f1c2", "author": "olli", "mine": true, "created": 1765000000,
+             "unsent": true, "body": "Why?"}}
+```
+
+- `add` takes any line of the view's diff, and on the new side any line of the file.
+  For several lines, `--start-line` is the first and `--line` the last. Pass the
+  file's `rev` as `--rev`, so a file that has changed since it was read is refused
+  rather than commented on in the wrong place.
+- `edit` changes only the user's own comments. If an agent had been told about it, it's
+  unsent again and gets `edited`. The same text again changes nothing.
+- `rm` takes the replies beneath it along. `--replies` is how many there were when it
+  was read; if there are more now, it's refused as `changed`.
+- `rm` answers `{"removed": ["a3f1c2", "b7e0d9"], "wasSent": true}`. With `wasSent`, an
+  agent may know about the comment, and isn't told that it's gone. It's also true for
+  comments from before riffnav kept track.
+- A `--body` can have several lines. Write it as `--body=TEXT` if it can start with a
+  dash.
+
+## `notify`
+
+Tells the agent in a herdr terminal about the unsent comments, as `S` does in a window.
+`ID` is what `hc get` takes. It tries once; trying again is up to the caller. Allow it
+30 seconds, as `hc` waits for someone typing in that terminal.
+
+| Reply | Meaning |
+|-------|---------|
+| `{"result": "sent", "ids": [...]}` | The agent has been told about these |
+| `{"result": "waiting", "why": ...}` | Nothing was typed. `why` is `blocked` (the agent has a question open), `draft` (there's unsent text in its prompt) or `sending` (a window or another `notify` is at it) |
+| `{"result": "nothing"}` | Nothing is unsent |
+| `{"result": "gone"}` | No agent runs in that terminal |
+
+A comment stops being unsent when an agent has been told about it, or answers it. The
+list is shared with riffnav's windows and kept when they close.

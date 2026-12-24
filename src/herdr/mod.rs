@@ -26,7 +26,7 @@ use anyhow::{Result, bail};
 
 pub use self::desktop::Agent;
 use self::desktop::AppPane;
-pub use self::notify::{Delivery, Notice, Progress};
+pub use self::notify::{Attempt, DRAFT, Delivery, Notice, Progress, SENDING, attempt, has_agent};
 use self::socket::TuiSocket;
 
 /// How long a single request may block on connect/read/write, or a single

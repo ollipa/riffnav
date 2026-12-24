@@ -124,7 +124,7 @@ riffnav comment list --json
 ### Diffs as JSON
 
 `riffnav json` writes a diff as JSON, for a program that draws it itself: hunks,
-syntax, moved code and viewed marks. See [`docs/json.md`](docs/json.md).
+syntax, moved code, viewed marks and review comments. See [`docs/json.md`](docs/json.md).
 
 ## Configuration
 
@@ -137,9 +137,10 @@ option.
 Inside [herdr](https://herdr.dev), the terminal multiplexer or the desktop app,
 `z` toggles zoom on riffnav's pane. Quitting undoes a zoom riffnav made.
 
-In the desktop app, `S` tells the agent in riffnav's tab about the comments you
-left since the last `S`, by typing a one-line `[riffnav]` notice into its
-terminal. With several agents in the tab, riffnav asks which one and remembers
+In the desktop app, `S` tells the agent in riffnav's tab about the comments it
+hasn't heard of yet, by typing a one-line `[riffnav]` notice into its
+terminal. Closing riffnav doesn't lose them: the next window still counts them as
+unsent. One that an agent has answered no longer counts. With several agents in the tab, riffnav asks which one and remembers
 the choice. An agent mid-turn gets the notice right away and queues it. One
 waiting on a question, or with your unsent text in its prompt, gets it once
 that clears; the header shows what is unsent or queued.

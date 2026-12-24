@@ -6,6 +6,7 @@ use serde::Serialize;
 use twox_hash::XxHash3_128;
 use unicode_width::UnicodeWidthChar;
 
+use super::comments::digest;
 use super::view::{Shown, View, hex, name, rev, viewed_hash};
 use super::{Failure, fail, syntax_skipped};
 use crate::autodiff::DiffSource;
@@ -106,7 +107,7 @@ pub fn overview(
     known: Option<String>,
 ) -> Result<Overview, Failure> {
     let review = ReviewStore::open(config.review_retention_days);
-    let comments = CommentStore::load(config.comment_retention_days);
+    let comments = CommentStore::open();
     let moves = split.then(|| MoveIndex::build(&view.files));
     let moves = moves.unwrap_or_default();
     let numbered: Vec<(usize, &FileDiff)> = view.files.iter().enumerate().collect();
@@ -137,6 +138,8 @@ pub fn overview(
     let Ok(text) = serde_json::to_vec(&body) else {
         return fail("git_failed", "the overview can't be written as JSON");
     };
+    // Their count alone wouldn't tell of an edit, or of one gone and one new.
+    let text = [&text, digest(&comments).as_bytes()].concat();
     let rev = hex(XxHash3_128::oneshot(&text));
     if known.as_ref() == Some(&rev) {
         return Ok(Overview::Same { same: true, rev });

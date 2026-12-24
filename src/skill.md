@@ -58,6 +58,9 @@ are stale, and the diff riffnav shows can switch on its own (a clean tree shows
 the branch against its base; the first edit widens it to everything since the
 fork). Re-run `riffnav comment context` before commenting again.
 
+The user can comment on several lines at once, which `comment list` shows as
+`src/app.rs:12-18` (`"start_line"` to `"line"` in `--json`). Yours name one line.
+
 Existing comments follow their code: `comment list` shows each at its line now.
 One whose line you rewrote or deleted moves to the replacement or the nearest
 line left, marked `outdated` (`"outdated": true` in `--json`).
@@ -99,11 +102,16 @@ In the herdr desktop app, the user can send you a notice like this, typed into
 your terminal by riffnav, not by the user:
 
 ```
-[riffnav] The user left 2 new review comments for you in /path/to/repo (branch main). Read them with `riffnav comment list` from that folder. ...
+[riffnav] The user left 2 new review comments for you in /path/to/repo (branch main): #a3f1c2, #b7e0d9. Read them with `riffnav comment list` from that folder. ...
 ```
 
 Run `riffnav comment list` in that folder (it may differ from your working
-directory or branch) and act on the comments.
+directory or branch) and act on the comments the notice names. One marked
+`(edited)` you were told about before: the user has changed its text since, so
+read it again.
+
+Reply to the comment itself (`--reply-to` with its id). That also tells riffnav
+you've read it, so the user isn't shown it as unsent.
 
 ## Good review comments
 

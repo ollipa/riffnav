@@ -4,7 +4,12 @@
 //! had typed it. An agent mid-turn gets it at once, as the agent queues it. An
 //! agent waiting on a question the text would answer isn't typed at: the notice
 //! waits in a background thread until the agent is free, and reports how it's
-//! getting on over a channel.
+//! getting on over a channel. `riffnav json notify` makes a single attempt instead,
+//! and leaves trying again to its caller.
+//!
+//! What a notice says is settled only when it's about to be typed, under a lock that
+//! windows and `riffnav json` share (see [`crate::comment::unsent`]), so comments
+//! someone else has told an agent about meanwhile aren't sent twice.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
@@ -17,6 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::desktop::{AppPane, run_for};
+use crate::comment::unsent::{Claim, Mailbox};
 
 /// How often a waiting notice looks at the agent again.
 const POLL: Duration = Duration::from_secs(1);
@@ -38,18 +44,23 @@ const SHELLS: &[&str] = &[
 /// How long `hc read` may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The status a notice waits on while the person has text in the agent's prompt.
-const DRAFT: &str = "draft in prompt";
+pub const DRAFT: &str = "draft in prompt";
+/// The status a notice waits on while another window or program is sending.
+pub const SENDING: &str = "another notice going";
+/// The status of an agent whose question the notice would answer.
+const BLOCKED_STATUS: &str = "blocked";
 /// Listing failures in a row that give up on the notice. One slow `herdr-app ls`
 /// shouldn't drop a notice that has been waiting for minutes.
 const LISTING_TRIES: u32 = 3;
 
-/// Text for one agent, and the comments it tells it about.
+/// The comments to tell one agent about.
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub terminal: String,
     pub label: String,
-    pub text: String,
     pub ids: Vec<String>,
+    /// Where they're kept, to see what's still unsent.
+    pub mailbox: Mailbox,
 }
 
 /// How a notice is getting on.
@@ -57,7 +68,10 @@ pub struct Notice {
 pub enum Progress {
     /// The agent is busy, with this status; the notice waits.
     Waiting(String),
-    Sent,
+    /// It went, with this many comments.
+    Sent(usize),
+    /// There was nothing left to tell: it was sent elsewhere, answered or deleted.
+    Nothing,
     /// The agent's terminal is gone.
     Gone,
     Failed(String),
@@ -165,41 +179,30 @@ fn deliver(
                 agent.status
             }
             Ok(Some(_)) if stopped.load(Ordering::Relaxed) => return,
-            // herdr keeps an agent's name and last status after it quits, so
-            // only what runs in the terminal right now says it's still there.
-            Ok(Some(_)) => match agent_running(hc, &notice.terminal) {
-                Ok(false) => {
-                    report(Progress::Gone);
-                    return;
-                }
-                Err(e) => {
-                    report(Progress::Failed(format!("{e:#}")));
-                    return;
-                }
-                Ok(true) => {
-                    misses = 0;
-                    match has_draft(hc, &notice.terminal) {
-                        // Typed after the person's unsent text, the notice
-                        // would go out as part of their message.
-                        Ok(true) => Some(DRAFT.into()),
-                        Err(e) => {
-                            report(Progress::Failed(format!("{e:#}")));
-                            return;
-                        }
-                        Ok(false) => match send(hc, &notice.terminal, &notice.text) {
-                            Ok(Sent::Yes) => {
-                                report(Progress::Sent);
-                                return;
-                            }
-                            Ok(Sent::Blocked) => Some("blocked".into()),
-                            Err(e) => {
-                                report(Progress::Failed(format!("{e:#}")));
-                                return;
-                            }
-                        },
+            Ok(Some(_)) => {
+                match attempt(hc, &notice.terminal, &notice.mailbox, Some(&notice.ids)) {
+                    Ok(Attempt::Waiting(status)) => {
+                        misses = 0;
+                        Some(status)
+                    }
+                    Ok(Attempt::Sent(ids)) => {
+                        report(Progress::Sent(ids.len()));
+                        return;
+                    }
+                    Ok(Attempt::Nothing) => {
+                        report(Progress::Nothing);
+                        return;
+                    }
+                    Ok(Attempt::Gone) => {
+                        report(Progress::Gone);
+                        return;
+                    }
+                    Err(e) => {
+                        report(Progress::Failed(format!("{e:#}")));
+                        return;
                     }
                 }
-            },
+            }
         };
         if let Some(status) = waiting
             && !report(Progress::Waiting(status))
@@ -210,12 +213,73 @@ fn deliver(
     }
 }
 
+/// How one try at telling an agent went.
+#[derive(Debug, PartialEq)]
+pub enum Attempt {
+    /// Not now, for this reason. Nothing was typed.
+    Waiting(String),
+    /// Told about the comments with these ids.
+    Sent(Vec<String>),
+    Nothing,
+    /// No agent runs in the terminal any more.
+    Gone,
+}
+
+/// Tell the agent in `terminal` about what's unsent in `mailbox`, of `only` those
+/// ids if given, unless now is a bad time for it.
+pub fn attempt(
+    hc: &OsStr,
+    terminal: &str,
+    mailbox: &Mailbox,
+    only: Option<&[String]>,
+) -> Result<Attempt> {
+    // herdr keeps an agent's name and last status after it quits, so only what
+    // runs in the terminal right now says it's still there.
+    let Some(got) = get(hc, terminal)?.filter(HcGet::runs_program) else {
+        return Ok(Attempt::Gone);
+    };
+    if got.status.is_some_and(|s| s.state == BLOCKED_STATUS) {
+        return Ok(Attempt::Waiting(BLOCKED_STATUS.into()));
+    }
+    // Typed after the person's unsent text, the notice would go out as part of
+    // their message.
+    if has_draft(hc, terminal)? {
+        return Ok(Attempt::Waiting(DRAFT.into()));
+    }
+    let letter = match mailbox.claim(only).context("reading the comments")? {
+        Claim::Ready(letter) => letter,
+        Claim::Nothing => return Ok(Attempt::Nothing),
+        Claim::Busy => return Ok(Attempt::Waiting(SENDING.into())),
+    };
+    match send(hc, terminal, &letter.text())? {
+        Sent::Blocked => Ok(Attempt::Waiting(BLOCKED_STATUS.into())),
+        Sent::Yes => {
+            let ids = letter.ids();
+            letter
+                .sent()
+                .context("the agent was told, but that couldn't be saved")?;
+            Ok(Attempt::Sent(ids))
+        }
+    }
+}
+
 /// Whether an agent still runs in `terminal`: something other than a shell at
 /// its prompt is in front. A terminal that's gone runs nothing.
 pub(super) fn agent_running(hc: &OsStr, terminal: &str) -> Result<bool> {
+    Ok(get(hc, terminal)?.is_some_and(|got| got.runs_program()))
+}
+
+/// Whether `terminal` has ever had an agent that says how it's doing. Anything else
+/// there, such as an editor, would take a notice for input.
+pub fn has_agent(hc: &OsStr, terminal: &str) -> Result<bool> {
+    Ok(get(hc, terminal)?.is_some_and(|got| got.status.is_some() && got.runs_program()))
+}
+
+/// What `hc` says of `terminal`, or `None` if there's no such terminal.
+fn get(hc: &OsStr, terminal: &str) -> Result<Option<HcGet>> {
     let done = run_for(hc, &["get", terminal, "--json"], GET_TIMEOUT)?;
     if done.status.code() == Some(NOT_FOUND) {
-        return Ok(false);
+        return Ok(None);
     }
     if !done.status.success() {
         match serde_json::from_str::<HcError>(&done.stderr) {
@@ -223,11 +287,9 @@ pub(super) fn agent_running(hc: &OsStr, terminal: &str) -> Result<bool> {
             Err(_) => bail!("hc get failed ({})", done.status),
         }
     }
-    let got: HcGet = serde_json::from_str(&done.stdout).context("parsing hc get")?;
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    Ok(got
-        .foreground
-        .is_some_and(|f| !is_shell(&f.name, program_name(&shell)) || runs_command(&f.argv)))
+    serde_json::from_str(&done.stdout)
+        .context("parsing hc get")
+        .map(Some)
 }
 
 /// Whether a shell's `argv` has it running a command (`fish -ic 'claude'`)
@@ -254,10 +316,27 @@ fn is_shell(name: &str, own_shell: &str) -> bool {
     SHELLS.contains(&name) || (!own_shell.is_empty() && name == own_shell)
 }
 
-/// `hc get --json`, keeping only what runs in front.
+/// `hc get --json`, keeping only what runs in front and what it last reported.
 #[derive(Deserialize)]
 struct HcGet {
     foreground: Option<HcForeground>,
+    #[serde(default)]
+    status: Option<HcStatus>,
+}
+
+impl HcGet {
+    /// Whether something other than a shell at its prompt is in front.
+    fn runs_program(&self) -> bool {
+        let shell = std::env::var("SHELL").unwrap_or_default();
+        self.foreground
+            .as_ref()
+            .is_some_and(|f| !is_shell(&f.name, program_name(&shell)) || runs_command(&f.argv))
+    }
+}
+
+#[derive(Deserialize)]
+struct HcStatus {
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -347,6 +426,8 @@ struct HcErrorBody {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::comment::CommentStore;
+    use crate::comment::testing::note;
     use crate::testing::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -364,6 +445,7 @@ mod tests {
         dir: TempDir,
         pane: AppPane,
         hc: OsString,
+        notice: Notice,
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> OsString {
@@ -405,16 +487,25 @@ printf '%s|%s|%s\n' "$1" "$2" "$3" >> sent
 exit "$(cat code 2>/dev/null || echo 0)""#,
             );
             let pane = AppPane::new("t1".into(), app, dir.join("view.json"));
-            Self { dir, pane, hc }
-        }
-
-        fn notice() -> Notice {
-            Notice {
+            let mut store = CommentStore::with_path(dir.join("comments").join("scope.json"));
+            let id = store.update(|s| s.add_own(note("f", 1, "mine"))).unwrap();
+            let notice = Notice {
                 terminal: "t2".into(),
                 label: "review".into(),
-                text: "[riffnav] hello".into(),
-                ids: vec!["a1".into()],
+                ids: vec![id],
+                mailbox: store.mailbox().unwrap(),
+            };
+            Self {
+                dir,
+                pane,
+                hc,
+                notice,
             }
+        }
+
+        /// One try, as `riffnav json notify` makes.
+        fn attempt(&self) -> Attempt {
+            attempt(&self.hc, "t2", &self.notice.mailbox, None).unwrap()
         }
 
         /// Run a delivery to the end, letting `step` change the world after each
@@ -424,7 +515,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             deliver(
                 &self.pane,
                 &self.hc,
-                &Self::notice(),
+                &self.notice,
                 Duration::ZERO,
                 &AtomicBool::new(false),
                 |p| {
@@ -449,8 +540,12 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
     fn a_free_agent_is_sent_to_at_once() {
         for status in ["null", r#""idle""#, r#""done""#, r#""working""#] {
             let fake = Fake::new("free", status);
-            assert_eq!(fake.run(|_, _| {}), [Progress::Sent], "{status}");
-            assert_eq!(fake.sent(), "send|t2|[riffnav] hello\n");
+            assert_eq!(fake.run(|_, _| {}), [Progress::Sent(1)], "{status}");
+            let sent = fake.sent();
+            assert!(
+                sent.starts_with("send|t2|[riffnav] The user left 1 new"),
+                "{sent}"
+            );
         }
     }
 
@@ -463,7 +558,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             }
         });
         let blocked = Progress::Waiting("blocked".into());
-        assert_eq!(seen, [blocked.clone(), blocked, Progress::Sent]);
+        assert_eq!(seen, [blocked.clone(), blocked, Progress::Sent(1)]);
         assert_eq!(
             fake.sent().lines().count(),
             1,
@@ -486,8 +581,46 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             }
         });
         let draft = Progress::Waiting(DRAFT.into());
-        assert_eq!(seen, [draft.clone(), draft, Progress::Sent]);
+        assert_eq!(seen, [draft.clone(), draft, Progress::Sent(1)]);
         assert_eq!(fake.sent().lines().count(), 1);
+    }
+
+    #[test]
+    fn a_single_attempt_says_what_it_would_wait_for() {
+        let fake = Fake::new("attempt", r#""idle""#);
+        let status = |state: &str| {
+            let front = r#""foreground":{"name":"claude"}"#;
+            fake.set(
+                "get.json",
+                &format!(r#"{{{front},"status":{{"state":"{state}"}}}}"#),
+            );
+        };
+        status("blocked");
+        assert_eq!(fake.attempt(), Attempt::Waiting("blocked".into()));
+        status("working");
+        fake.set("code", "9");
+        assert_eq!(fake.attempt(), Attempt::Waiting("blocked".into()));
+        fake.set("code", "0");
+        let held = fake.notice.mailbox.claim(None).unwrap();
+        assert_eq!(fake.attempt(), Attempt::Waiting(SENDING.into()));
+        drop(held);
+        assert_eq!(fake.attempt(), Attempt::Sent(fake.notice.ids.clone()));
+        assert_eq!(fake.attempt(), Attempt::Nothing);
+        assert_eq!(fake.sent().lines().count(), 2, "one refused and one taken");
+    }
+
+    /// `S` in a window and `riffnav json notify` at the same moment.
+    #[test]
+    fn two_senders_at_once_send_once() {
+        let fake = Fake::new("race", r#""idle""#);
+        let ends: Vec<Progress> = thread::scope(|scope| {
+            let sender = || fake.run(|_, _| thread::sleep(Duration::from_millis(20)));
+            let both = [scope.spawn(sender), scope.spawn(sender)];
+            both.map(|s| s.join().unwrap().pop().unwrap()).into()
+        });
+        assert_eq!(fake.sent().lines().count(), 1);
+        assert!(ends.contains(&Progress::Sent(1)), "{ends:?}");
+        assert!(ends.contains(&Progress::Nothing), "{ends:?}");
     }
 
     #[test]
@@ -514,7 +647,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             }
         });
         let blocked = Progress::Waiting("blocked".into());
-        assert_eq!(seen, [blocked.clone(), blocked, Progress::Sent]);
+        assert_eq!(seen, [blocked.clone(), blocked, Progress::Sent(1)]);
     }
 
     #[test]
@@ -613,7 +746,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
         deliver(
             &fake.pane,
             &fake.hc,
-            &Fake::notice(),
+            &fake.notice,
             Duration::ZERO,
             &AtomicBool::new(false),
             |_| {
@@ -635,7 +768,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
         deliver(
             &fake.pane,
             &fake.hc,
-            &Fake::notice(),
+            &fake.notice,
             Duration::ZERO,
             &stopped,
             |p| {
@@ -652,7 +785,7 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
     #[test]
     fn a_delivery_reports_through_its_channel() {
         let fake = Fake::new("thread", r#""idle""#);
-        let delivery = Delivery::start(fake.pane.clone(), fake.hc.clone(), Fake::notice());
+        let delivery = Delivery::start(fake.pane.clone(), fake.hc.clone(), fake.notice.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let last = loop {
             if let Some(p) = delivery.poll() {
@@ -661,6 +794,6 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(last, Progress::Sent);
+        assert_eq!(last, Progress::Sent(1));
     }
 }

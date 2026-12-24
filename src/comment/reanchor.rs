@@ -99,6 +99,68 @@ fn map_with(diff: &LineDiff, line: u32) -> Option<Moved> {
     })
 }
 
+/// Where a comment's lines are now: `start` is `None` for a single one.
+#[derive(Debug, PartialEq, Eq)]
+struct Place {
+    start: Option<u32>,
+    line: u32,
+    outdated: bool,
+}
+
+/// Where lines `start` to `line` of the old text are in the new one: the ones that
+/// survived and what replaced the others, with anything written in between. Lines
+/// deleted at either end just shorten it. If all of them were, it's the one line
+/// [`map_with`] gives the last.
+fn map_range(diff: &LineDiff, start: Option<u32>, line: u32) -> Option<Place> {
+    let last = map_with(diff, line)?;
+    let single = Place {
+        start: None,
+        line: last.line,
+        outdated: last.outdated,
+    };
+    let Some(first) = start.and_then(|n| (n as usize).checked_sub(1)) else {
+        return Some(single);
+    };
+    let end = line as usize; // Counted from 0, the line after the last.
+    let mut kept: Option<(usize, usize)> = None;
+    let mut outdated = false;
+    for op in &diff.ops {
+        let old = op.old_range();
+        let (from, to) = (old.start.max(first), old.end.min(end));
+        if from >= to {
+            continue;
+        }
+        let new = op.new_range();
+        let part = match op {
+            DiffOp::Equal { .. } => (new.start + from - old.start, new.start + to - old.start),
+            DiffOp::Replace { .. } => {
+                outdated = true;
+                let at = |i: usize| new.start + (i - old.start).min(new.len() - 1);
+                // All of the replacement, if the last line replaced is in here.
+                let stop = if to == old.end {
+                    new.end
+                } else {
+                    at(to - 1) + 1
+                };
+                (at(from), stop)
+            }
+            _ => {
+                outdated = true;
+                continue;
+            }
+        };
+        kept = Some((kept.map_or(part.0, |(from, _)| from), part.1));
+    }
+    let Some((from, to)) = kept else {
+        return Some(single);
+    };
+    Some(Place {
+        start: (to - from > 1).then_some(from as u32 + 1),
+        line: to as u32,
+        outdated,
+    })
+}
+
 /// The line of `text` nearest `line` that reads as `code` does, within
 /// [`SEARCH_LINES`]. A line too short to tell apart from others (a lone brace)
 /// isn't looked for.
@@ -119,6 +181,7 @@ pub fn find_near(text: &str, code: &str, line: u32) -> Option<u32> {
 /// How a comment changes to follow its code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
+    start: Option<u32>,
     line: u32,
     text: Arc<Text>,
     code: Option<String>,
@@ -190,6 +253,7 @@ impl<'r> Current<'r> {
                 store.edit(&id, |c| {
                     c.file.clone_from(&file);
                     c.side = side;
+                    c.start_line = change.start;
                     c.line = change.line;
                     c.snapshot = Some(change.text.key.clone());
                     c.code.clone_from(&change.code);
@@ -217,7 +281,8 @@ impl<'r> Current<'r> {
     fn plan(&self, store: &CommentStore, c: &Comment) -> Option<Change> {
         let now = self.text(&c.file, c.side)?;
         let diff_hash = self.diff_hash(&c.file)?.to_string();
-        let change = |line: u32, code: Option<String>, outdated: bool| Change {
+        let change = |start: Option<u32>, line: u32, code: Option<String>, outdated| Change {
+            start,
             line,
             text: now.clone(),
             code,
@@ -229,31 +294,41 @@ impl<'r> Current<'r> {
             // did): the note is still on the code it was about, so it's no
             // longer flagged as on changed code.
             let stale = c.diff_hash.as_ref().is_some_and(|h| *h != diff_hash);
-            return stale.then(|| change(c.line, c.code.clone(), c.outdated));
+            return stale.then(|| change(c.start_line, c.line, c.code.clone(), c.outdated));
         }
         if let Some(diff) = c
             .snapshot
             .as_deref()
             .and_then(|then| self.diff(store, then, &now))
         {
-            let moved = map_with(&diff, c.line)?;
+            let moved = map_range(&diff, c.start_line, c.line)?;
             let code = match moved.outdated {
                 // What was commented on, not what replaced it.
                 true => c.code.clone(),
                 false => now.line(moved.line).map(str::to_string),
             };
-            return Some(change(moved.line, code, c.outdated || moved.outdated));
+            return Some(change(
+                moved.start,
+                moved.line,
+                code,
+                c.outdated || moved.outdated,
+            ));
         }
         if let Some(code) = &c.code
             && let Some(line) = find_near(&now.text, code, c.line)
         {
-            return Some(change(line, Some(code.clone()), c.outdated));
+            // Only the last line's text is known, so the others go along with it.
+            let start = c
+                .start_line
+                .map(|start| line.saturating_sub(c.line - start));
+            let start = start.filter(|start| (1..line).contains(start));
+            return Some(change(start, line, Some(code.clone()), c.outdated));
         }
         // Written before snapshots, against this very diff: the file is as the
         // comment saw it, so it can start following from here.
         if c.diff_hash.as_deref() == Some(diff_hash.as_str()) {
             let code = now.line(c.line)?.to_string();
-            return Some(change(c.line, Some(code), c.outdated));
+            return Some(change(c.start_line, c.line, Some(code), c.outdated));
         }
         None
     }
@@ -291,6 +366,7 @@ pub fn inherit(store: &CommentStore, parent: &Comment, reply: &mut Comment) {
     let root = store.root_of(parent);
     reply.file.clone_from(&root.file);
     reply.side = root.side;
+    reply.start_line = root.start_line;
     reply.line = root.line;
     reply.diff_hash.clone_from(&root.diff_hash);
     reply.snapshot.clone_from(&root.snapshot);
@@ -421,6 +497,59 @@ mod tests {
         fn at(&self, id: &str) -> (u32, bool) {
             let c = self.store.get(id).unwrap();
             (c.line, c.outdated)
+        }
+    }
+
+    /// Where lines 2 to 4 of `one()`, `two()`, `three()` inside a function went.
+    fn range(after: &str) -> (Option<u32>, u32, bool) {
+        let place = map_range(&LineDiff::new(BEFORE, after), Some(2), 4).unwrap();
+        (place.start, place.line, place.outdated)
+    }
+
+    #[test]
+    fn a_range_moves_whole_and_takes_in_what_is_written_inside_it() {
+        let after = "// x\nfn a() {\n    one();\n    two();\n    three();\n}\n";
+        assert_eq!(range(after), (Some(3), 5, false));
+        let after = "fn a() {\n    one();\n    more();\n    two();\n    three();\n}\n";
+        assert_eq!(range(after), (Some(2), 5, false));
+        // Written just outside it, on either side, it isn't.
+        let after = "fn a() {\n    x();\n    one();\n    two();\n    three();\n    y();\n}\n";
+        assert_eq!(range(after), (Some(3), 5, false));
+    }
+
+    #[test]
+    fn a_range_keeps_what_survives_an_edit_and_is_outdated() {
+        assert_eq!(
+            range("fn a() {\n    two();\n    three();\n}\n"),
+            (Some(2), 3, true)
+        );
+        assert_eq!(
+            range("fn a() {\n    one();\n    two();\n}\n"),
+            (Some(2), 3, true)
+        );
+        assert_eq!(range("fn a() {\n    two();\n}\n"), (None, 2, true));
+        // Rewritten at the end, into more lines.
+        let after = "fn a() {\n    one();\n    two();\n    t(\n      3);\n}\n";
+        assert_eq!(range(after), (Some(2), 5, true));
+        // All gone: the line after it, as for a single line.
+        assert_eq!(range("fn a() {\n}\n"), (None, 2, true));
+    }
+
+    #[test]
+    fn a_thread_on_a_range_moves_with_its_replies() {
+        let mut fx = Fixture::new();
+        fx.sides("", BEFORE);
+        let id = fx.add(Side::New, 4);
+        fx.store.edit(&id, |c| c.start_line = Some(2));
+        let mut reply = note("", 0, "reply");
+        reply.reply_to = Some(id.clone());
+        let root = fx.store.get(&id).unwrap().clone();
+        inherit(&fx.store, &root, &mut reply);
+        let reply = fx.store.add(reply);
+        fx.sides("", &format!("// 1\n{BEFORE}"));
+        assert_eq!(fx.follow(), 1);
+        for id in [&id, &reply] {
+            assert_eq!(fx.store.get(id).unwrap().lines(), "3-5");
         }
     }
 

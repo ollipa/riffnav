@@ -216,6 +216,7 @@ impl App {
             id: String::new(),
             file: pending.file.clone(),
             side: pending.anchor.side,
+            start_line: None,
             line: pending.anchor.line,
             body: body.to_string(),
             author: self.comment_author.clone(),
@@ -225,6 +226,7 @@ impl App {
             snapshot: None,
             code: None,
             outdated: false,
+            edited: None,
         };
         let current = Self::current_code(&self.files, &mut self.blobs);
         // Read before the store's lock is taken, rather than under it.
@@ -236,7 +238,7 @@ impl App {
                 Some(parent) => reanchor::inherit(store, parent, &mut comment),
                 None => current.stamp(store, &mut comment),
             }
-            store.add(comment)
+            store.add_own(comment)
         });
         self.bump_comments();
         match saved {
@@ -245,7 +247,6 @@ impl App {
                     "💬 Commented on {}:{}  (#{id})",
                     pending.file, pending.anchor.line
                 ));
-                self.record_written(id);
             }
             Err(e) => {
                 self.composer = Some(Composer::new(PendingComment {

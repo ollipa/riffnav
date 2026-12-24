@@ -577,3 +577,293 @@ fn failures_have_codes_and_nothing_to_show_is_not_one() {
     fs::write(repo.0.join("config/riffnav/config.toml"), "nope = 1\n").unwrap();
     assert_eq!(code(&["overview"]), "bad_config");
 }
+
+/// What `json comments` says, by the body of each thread's first comment.
+fn threads(repo: &Repo, args: &[&str]) -> Vec<Value> {
+    list(&repo.json(&[&["comments"], args].concat())["threads"]).clone()
+}
+
+#[test]
+fn a_comment_on_several_lines_follows_them() {
+    let repo = two_hunks();
+    let rev = repo.json(&["overview"])["files"][0]["rev"].clone();
+    let rev = rev.as_str().unwrap();
+    let add = [
+        "comment",
+        "add",
+        "--side",
+        "new",
+        "--start-line",
+        "4",
+        "--line",
+        "6",
+    ];
+    let text = ["--rev", rev, "--body=- why\nthis?", "--", "src/a.rs"];
+    let made = repo.json(&[&add[..], &text].concat())["comment"].clone();
+    assert_eq!(made["body"], "- why\nthis?");
+    assert_eq!(
+        (&made["mine"], &made["unsent"]),
+        (&true.into(), &true.into())
+    );
+
+    let there = threads(&repo, &[]);
+    assert_eq!(there.len(), 1);
+    assert_eq!(
+        (&there[0]["startLine"], &there[0]["line"]),
+        (&4.into(), &6.into())
+    );
+    let content = repo.json(&["files", "--", "src/a.rs"]);
+    let content = lines(&content["files"][0]);
+    for (row, line) in [("startRow", 4), ("row", 6)] {
+        let row = there[0][row].as_u64().unwrap() as usize;
+        assert_eq!(content[row]["new"], line);
+    }
+
+    // An agent edits above it, and the comment can't be made on the old diff.
+    let text = fs::read_to_string(repo.dir().join("src/a.rs")).unwrap();
+    repo.write("src/a.rs", &format!("// one\n// two\n{text}"));
+    let store = repo.0.join("state/riffnav/comments");
+    let before = tree(&store);
+    let there = threads(&repo, &[]);
+    assert_eq!(
+        (&there[0]["startLine"], &there[0]["line"]),
+        (&6.into(), &8.into())
+    );
+    assert_eq!(there[0]["outdated"], false);
+    assert_eq!(tree(&store), before, "reading saves nothing");
+    let stale = ["--rev", rev, "--body", "x", "--", "src/a.rs"];
+    assert_eq!(repo.error(&[&add[..], &stale].concat())["code"], "changed");
+
+    // The agent's command line shows the range too.
+    let out = comment(&repo, &["list"]);
+    assert!(out.contains("src/a.rs:6-8 (new)"), "{out}");
+}
+
+/// Every file under `dir` and what's in it.
+fn tree(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => out.extend(tree(&path)),
+            false => out.push((path.clone(), fs::read(&path).unwrap())),
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `riffnav comment …`, as an agent runs it.
+fn comment(repo: &Repo, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_riffnav"))
+        .arg("comment")
+        .args(args)
+        .env("XDG_STATE_HOME", repo.0.join("state"))
+        .env("XDG_CONFIG_HOME", repo.0.join("config"))
+        .current_dir(repo.dir())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn comments_go_on_lines_the_file_has() {
+    let repo = two_hunks();
+    let add = |side: &str, lines: &[&str]| {
+        let args = [
+            &["comment", "add", "--side", side, "--body", "x"],
+            lines,
+            &["--", "src/a.rs"],
+        ];
+        args.concat()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let ok = |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        repo.json(&args)
+    };
+    let code = |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        repo.error(&args)["code"].clone()
+    };
+    ok(add("old", &["--line", "5"]));
+    // Between the hunks, which a reader can open on the new side.
+    ok(add("new", &["--start-line", "20", "--line", "22"]));
+    let gap = threads(&repo, &[]).pop().unwrap();
+    assert_eq!((&gap["startLine"], &gap["row"]), (&20.into(), &Value::Null));
+    assert_eq!(code(add("old", &["--line", "20"])), "bad_line");
+    assert_eq!(code(add("new", &["--line", "61"])), "bad_line");
+    assert_eq!(
+        code(add("new", &["--start-line", "6", "--line", "5"])),
+        "bad_line"
+    );
+    let blank = [
+        "comment", "add", "--side", "new", "--line", "5", "--body", " ", "--", "src/a.rs",
+    ];
+    assert_eq!(repo.error(&blank)["code"], "bad_request");
+
+    // A window on another view has no say, and its file isn't touched.
+    repo.git(&["add", "-A"]);
+    assert_eq!(
+        repo.error(&[
+            "comment", "add", "--view", "unstaged", "--side", "new", "--line", "5", "--body", "x",
+            "--", "src/a.rs"
+        ])["code"],
+        "no_such_file"
+    );
+    assert!(!repo.0.join("state/riffnav/sessions").exists());
+}
+
+#[test]
+fn a_thread_is_answered_edited_and_deleted() {
+    let repo = two_hunks();
+    let add = [
+        "comment", "add", "--side", "new", "--line", "5", "--body", "why?", "--", "src/a.rs",
+    ];
+    let id = repo.json(&add)["comment"]["id"].clone();
+    let id = id.as_str().unwrap();
+    let unsent = || repo.json(&["comments", "--unsent"])["unsent"].clone();
+    assert_eq!(unsent(), 1);
+
+    // Answered, so read.
+    comment(
+        &repo,
+        &[
+            "add",
+            "--reply-to",
+            id,
+            "--author",
+            "claude",
+            "--body",
+            "because",
+        ],
+    );
+    assert_eq!(unsent(), 0);
+    let thread = &threads(&repo, &[])[0]["comments"];
+    assert_eq!(thread[1]["replyTo"], id);
+    assert_eq!(
+        (&thread[0]["mine"], &thread[1]["mine"]),
+        (&true.into(), &false.into())
+    );
+    let theirs = thread[1]["id"].as_str().unwrap().to_string();
+
+    let edited = repo.json(&["comment", "edit", "--id", id, "--body=-really?"]);
+    assert_eq!(edited["comment"]["body"], "-really?");
+    assert!(edited["comment"]["edited"].is_u64());
+    assert_eq!(unsent(), 1);
+    assert!(comment(&repo, &["list"]).contains("(edited)"));
+    let code = |args: &[&str]| repo.error(args)["code"].clone();
+    assert_eq!(
+        code(&["comment", "edit", "--id", &theirs, "--body", "x"]),
+        "not_yours"
+    );
+    assert_eq!(
+        code(&["comment", "edit", "--id", "nope", "--body", "x"]),
+        "no_such_comment"
+    );
+
+    let mine = repo.json(&["comment", "reply", "--to", &theirs, "--body", "ok"]);
+    assert_eq!(mine["comment"]["unsent"], true);
+    assert_eq!(unsent(), 2);
+
+    assert_eq!(
+        code(&["comment", "rm", "--id", id, "--replies", "1"]),
+        "changed"
+    );
+    let gone = repo.json(&["comment", "rm", "--id", id, "--replies", "2"]);
+    assert_eq!(list(&gone["removed"]).len(), 3);
+    assert_eq!(gone["wasSent"], true);
+    assert_eq!(unsent(), 0);
+    let id = repo.json(&add)["comment"]["id"].clone();
+    let gone = repo.json(&["comment", "rm", "--id", id.as_str().unwrap()]);
+    assert_eq!(gone["wasSent"], false);
+}
+
+#[test]
+fn a_reader_learns_of_any_change_to_the_comments() {
+    let repo = two_hunks();
+    let add = [
+        "comment", "add", "--side", "new", "--line", "5", "--body", "why?", "--", "src/a.rs",
+    ];
+    let id = repo.json(&add)["comment"]["id"].clone();
+    let id = id.as_str().unwrap();
+    let revs = || {
+        let rev = |args: &[&str]| repo.json(args)["rev"].as_str().unwrap().to_string();
+        (rev(&["comments"]), rev(&["overview"]))
+    };
+    let (comments, overview) = revs();
+    let again = repo.json(&["comments", "--if-changed", &comments]);
+    assert_eq!(
+        (&again["same"], &again["threads"]),
+        (&true.into(), &Value::Null)
+    );
+    // The same number of comments, saying something else.
+    repo.json(&["comment", "edit", "--id", id, "--body", "how?"]);
+    let (edited, overview_edited) = revs();
+    assert_ne!(comments, edited);
+    assert_ne!(overview, overview_edited);
+
+    let watch = repo.json(&["comments", "--unsent"])["watch"].clone();
+    assert!(fs::read_dir(watch.as_str().unwrap()).unwrap().count() > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_notice_goes_once_and_says_why_it_waits() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = two_hunks();
+    let bin = repo.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let hc = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase $1 in\n\
+              get) cat get.json;;\n\
+              read) echo '{\"text\":\"\"}';;\n\
+              send) printf '%s\\n' \"$3\" >> sent; exit \"$(cat code)\";;\nesac\n";
+    fs::write(bin.join("hc"), hc).unwrap();
+    fs::set_permissions(bin.join("hc"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(bin.join("code"), "0").unwrap();
+    let agent = |json: &str| fs::write(bin.join("get.json"), json).unwrap();
+    let notify = || {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = Command::new(env!("CARGO_BIN_EXE_riffnav"))
+            .args(["json", "notify", "--terminal", "t9"])
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", repo.0.join("state"))
+            .env("XDG_CONFIG_HOME", repo.0.join("config"))
+            .current_dir(repo.dir())
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(notify()["result"], "nothing");
+    let add = [
+        "comment", "add", "--side", "new", "--line", "5", "--body", "why?", "--", "src/a.rs",
+    ];
+    let id = repo.json(&add)["comment"]["id"].clone();
+
+    // An editor, which would take the notice for input.
+    agent(r#"{"foreground":{"name":"vim"},"status":null}"#);
+    assert_eq!(notify()["result"], "gone");
+    agent(r#"{"foreground":{"name":"claude"},"status":{"state":"blocked"}}"#);
+    let waiting = notify();
+    assert_eq!(
+        (&waiting["result"], &waiting["why"]),
+        (&"waiting".into(), &"blocked".into())
+    );
+    agent(r#"{"foreground":{"name":"claude"},"status":{"state":"idle"}}"#);
+    fs::write(bin.join("code"), "4").unwrap();
+    assert_eq!(notify()["error"]["code"], "not_sent");
+    assert_eq!(repo.json(&["comments", "--unsent"])["unsent"], 1);
+    fs::write(bin.join("code"), "0").unwrap();
+    let sent = notify();
+    assert_eq!((&sent["result"], &sent["ids"][0]), (&"sent".into(), &id));
+    assert_eq!(notify()["result"], "nothing");
+    let told = fs::read_to_string(bin.join("sent")).unwrap();
+    let told = told.lines().last().unwrap();
+    assert!(
+        told.contains(&format!("#{}", id.as_str().unwrap())),
+        "{told}"
+    );
+}

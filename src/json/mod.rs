@@ -4,6 +4,7 @@
 //! contract with programs outside this repository, written down in `docs/json.md`:
 //! a change that would break a reader raises [`SCHEMA`].
 
+mod comments;
 mod content;
 mod lines;
 mod overview;
@@ -14,7 +15,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::cli::{JsonArgs, JsonCmd};
+use crate::cli::{JsonArgs, JsonCmd, JsonCommentCmd};
 use crate::config::Config;
 use crate::diff::FileDiff;
 use crate::review::ReviewStore;
@@ -157,6 +158,27 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             let view = View::load(view, &config, repo)?;
             print(content::search(&view, &query, max))
         }
+        JsonCmd::Comments {
+            view,
+            unsent,
+            if_changed,
+        } => match unsent {
+            true => print(comments::unsent()?),
+            false => {
+                let view = View::load(view, &config, repo)?;
+                print(comments::comments(&view, &config, if_changed)?)
+            }
+        },
+        JsonCmd::Comment(command) => match command {
+            JsonCommentCmd::Add(mut args) => {
+                let view = View::load(std::mem::take(&mut args.view), &config, repo)?;
+                print(comments::add(&view, &config, &args)?)
+            }
+            JsonCommentCmd::Reply { to, body } => print(comments::reply(&config, &to, &body)?),
+            JsonCommentCmd::Edit { id, body } => print(comments::edit(&config, &id, &body)?),
+            JsonCommentCmd::Rm { id, replies } => print(comments::remove(&config, &id, replies)?),
+        },
+        JsonCmd::Notify { terminal } => print(comments::notify(&terminal)?),
         JsonCmd::Viewed {
             view,
             set,

@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 use twox_hash::XxHash3_128;
 
 use super::snapshot::Snapshots;
+use super::unsent::{self, Mailbox, Unsent};
 use crate::state::{self, DAY_SECS};
 
 /// Which side of the diff a comment hangs on. A comment on a removed line
 /// anchors to `Old`; on an added or context line, to `New`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(clap::ValueEnum)]
 pub enum Side {
     Old,
     New,
@@ -58,6 +60,11 @@ pub struct Comment {
     /// for a deletion.
     pub file: String,
     pub side: Side,
+    /// The first line it's about, if that's several. An older riffnav drops this
+    /// when it saves, which leaves the comment on its last line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// The line it hangs under: the last one it's about.
     pub line: u32,
     pub body: String,
     pub author: String,
@@ -84,6 +91,9 @@ pub struct Comment {
     /// the code that replaced it, or the nearest line that survived.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outdated: bool,
+    /// Unix seconds when it was last edited after an agent had been told of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited: Option<u64>,
 }
 
 impl Comment {
@@ -91,6 +101,14 @@ impl Comment {
         Anchor {
             side: self.side,
             line: self.line,
+        }
+    }
+
+    /// The lines it's about, to read: `18`, or `12-18`.
+    pub fn lines(&self) -> String {
+        match self.start_line {
+            Some(start) => format!("{start}-{}", self.line),
+            None => self.line.to_string(),
         }
     }
 
@@ -122,6 +140,9 @@ pub struct CommentStore {
     repo: String,
     branch: String,
     comments: Vec<Comment>,
+    /// The person's comments no agent has been told about, oldest first. Only ever
+    /// of comments in the store.
+    unsent: Vec<Unsent>,
     /// How many comments render in each file, by their thread root's file the
     /// way [`Self::threads`] places them. Rebuilt on every change, since the
     /// tree asks for it per row per frame.
@@ -141,6 +162,7 @@ impl CommentStore {
             repo: String::new(),
             branch: String::new(),
             comments: Vec::new(),
+            unsent: Vec::new(),
             counts: HashMap::new(),
             snapshots: Snapshots::memory(),
             dirty: false,
@@ -151,34 +173,72 @@ impl CommentStore {
     /// first. Falls back to a session-only store outside a repo.
     pub fn load(retention_days: u64) -> Self {
         let retention = retention_days.saturating_mul(DAY_SECS);
-        let (Some((repo, branch)), Some(dir)) = (state::detect_scope(), state::dir("comments"))
-        else {
-            return Self::disabled();
-        };
-        let path = state::scope_path(&dir, &repo, &branch);
-        let snapshots = state::dir("snapshots").map_or_else(Snapshots::memory, Snapshots::at);
-
+        let store = Self::open();
         // Reap branch files untouched for `retention`, but never the one we're
         // about to use — opening a branch counts as keeping it alive. Under the
         // lock, so a file another process is rewriting isn't deleted under it.
         // Then the snapshots no comment left anywhere refers to.
-        if let Some(_lock) = state::lock(&dir) {
-            state::sweep(&dir, retention, &path);
-            snapshots.sweep(&dir);
+        if let Some(path) = &store.path
+            && let Some(_lock) = state::lock(&store.root)
+        {
+            state::sweep(&store.root, retention, path);
+            store.snapshots.sweep(&store.root);
         }
+        store
+    }
 
+    /// [`Self::load`] without the sweep, for a command that only looks.
+    pub fn open() -> Self {
+        let (Some((repo, branch)), Some(root)) = (state::detect_scope(), state::dir("comments"))
+        else {
+            return Self::disabled();
+        };
         let mut store = Self {
-            path: Some(path),
-            root: dir,
+            path: Some(state::scope_path(&root, &repo, &branch)),
+            root,
             repo,
             branch,
-            comments: Vec::new(),
-            counts: HashMap::new(),
-            snapshots,
-            dirty: false,
+            snapshots: state::dir("snapshots").map_or_else(Snapshots::memory, Snapshots::at),
+            ..Self::disabled()
         };
         store.reload();
         store
+    }
+
+    /// Where this branch's comments are, to send them from another thread. `None`
+    /// when session-only, as no agent could read those.
+    pub fn mailbox(&self) -> Option<Mailbox> {
+        Some(Mailbox {
+            path: self.path.clone()?,
+            root: self.root.clone(),
+            repo: self.repo.clone(),
+            branch: self.branch.clone(),
+        })
+    }
+
+    /// The store `mailbox` was made from, as it is now. For sending, which has no
+    /// use for snapshots.
+    pub(super) fn open_mailbox(mailbox: &Mailbox) -> io::Result<Self> {
+        let mut store = Self {
+            path: Some(mailbox.path.clone()),
+            root: mailbox.root.clone(),
+            repo: mailbox.repo.clone(),
+            branch: mailbox.branch.clone(),
+            ..Self::disabled()
+        };
+        store.read()?;
+        Ok(store)
+    }
+
+    /// The directory every scope's comments are under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Keep what's written from here on out of the snapshots on disk, for a store
+    /// whose changes won't be saved.
+    pub fn only_look(&mut self) {
+        self.snapshots.only_look();
     }
 
     /// Re-read the backing file, discarding in-memory state. Called on startup
@@ -209,7 +269,9 @@ impl CommentStore {
             Ok(comments) => (comments, Ok(())),
             Err(e) => (Vec::new(), Err(e)),
         };
+        self.unsent = unsent::read(path).unwrap_or_default();
         self.comments = comments;
+        self.forget_missing();
         self.dirty = false;
         self.recount();
         result
@@ -249,16 +311,6 @@ impl CommentStore {
         self.path.as_deref()
     }
 
-    /// The repository's top folder, empty when session-only.
-    pub fn repo(&self) -> &str {
-        &self.repo
-    }
-
-    /// The branch, `(detached)` off one, empty when session-only.
-    pub fn branch(&self) -> &str {
-        &self.branch
-    }
-
     pub fn all(&self) -> &[Comment] {
         &self.comments
     }
@@ -291,6 +343,84 @@ impl CommentStore {
     /// The file a comment renders in: its thread root's (see [`Self::root_of`]).
     pub fn file_of<'a>(&'a self, c: &'a Comment) -> &'a str {
         &self.root_of(c).file
+    }
+
+    /// Take comments that are gone off the unsent list.
+    fn forget_missing(&mut self) {
+        let comments = &self.comments;
+        self.unsent
+            .retain(|u| comments.iter().any(|c| c.id == u.id));
+    }
+
+    /// The person's comments no agent has been told about, oldest first.
+    pub fn unsent(&self) -> &[Unsent] {
+        &self.unsent
+    }
+
+    pub fn is_unsent(&self, id: &str) -> bool {
+        self.unsent.iter().any(|u| u.id == id)
+    }
+
+    /// [`Self::add`] for a comment the person wrote, which an agent should hear of.
+    pub fn add_own(&mut self, comment: Comment) -> String {
+        let body = comment.body.clone();
+        let id = self.add(comment);
+        self.unsent.push(Unsent::new(&id, &body, false));
+        id
+    }
+
+    /// Note that an agent answered the comment with `id`: it has read that one, and
+    /// what that one answers. The others in the thread may be newer than what it
+    /// read, so they stay unsent, as does one edited since it was told.
+    pub fn answered(&mut self, id: &str) {
+        let mut read = Vec::new();
+        let mut next = self.get(id);
+        while let Some(c) = next.filter(|c| !read.contains(&c.id)) {
+            read.push(c.id.clone());
+            next = c.reply_to.as_deref().and_then(|p| self.get(p));
+        }
+        self.unsent.retain(|u| u.edited || !read.contains(&u.id));
+        self.dirty = true;
+    }
+
+    /// Give the person's comment with `id` a new text, saying whether there is one.
+    /// An agent that was told about the old text has to hear of it again.
+    pub fn rewrite(&mut self, id: &str, body: &str) -> bool {
+        let Some(c) = self.get(id) else {
+            return false;
+        };
+        if c.body == body {
+            return true;
+        }
+        let known = self.unsent.iter().find(|u| u.id == id);
+        let edited = known.is_none_or(|u| u.edited);
+        let now = Unsent::new(id, body, edited);
+        self.unsent.retain(|u| u.id != id);
+        self.unsent.push(now);
+        self.edit(id, |c| {
+            c.body = body.to_string();
+            if edited {
+                c.edited = Some(state::now_unix());
+            }
+        })
+    }
+
+    /// Take `sent` off the unsent list. One edited since the notice was written
+    /// stays, as an edit of something the agent now knows about.
+    pub(super) fn mark_sent(&mut self, sent: &[Unsent]) {
+        self.unsent.retain(|u| !sent.contains(u));
+        let left = self.unsent.iter_mut();
+        let left = left.filter(|u| sent.iter().any(|s| s.id == u.id));
+        let ids: Vec<String> = left
+            .map(|u| {
+                u.edited = true;
+                u.id.clone()
+            })
+            .collect();
+        for id in ids {
+            self.edit(&id, |c| c.edited = Some(state::now_unix()));
+        }
+        self.dirty = true;
     }
 
     /// Rebuild [`Self::counts`] after the comments changed.
@@ -463,6 +593,7 @@ impl CommentStore {
         let removed = before - self.comments.len();
         if removed > 0 {
             self.dirty = true;
+            self.forget_missing();
             self.recount();
         }
         removed
@@ -497,6 +628,7 @@ impl CommentStore {
                 )));
             }
         }
+        unsent::write(&path, &self.unsent)?;
         self.dirty = false;
         Ok(())
     }
@@ -537,9 +669,7 @@ impl CommentStore {
             path: Some(path),
             repo: "repo".to_string(),
             branch: "branch".to_string(),
-            comments: Vec::new(),
-            counts: HashMap::new(),
-            dirty: false,
+            ..Self::disabled()
         }
     }
 }
@@ -555,6 +685,75 @@ mod tests {
             created: 100,
             ..note(file, line, body)
         }
+    }
+
+    /// The person's comments, and what's left unsent of them, by id.
+    fn unsent(store: &CommentStore) -> Vec<&str> {
+        store.unsent().iter().map(|u| u.id.as_str()).collect()
+    }
+
+    #[test]
+    fn what_is_unsent_outlives_the_window_and_the_comments_file_is_as_before() {
+        let dir = TempDir::new("unsent-kept");
+        let path = dir.join("scope.json");
+        let mut store = CommentStore::with_path(path.clone());
+        let id = store.update(|s| {
+            s.add(draft("f", 1, "an agent's"));
+            s.add_own(draft("f", 2, "mine"))
+        });
+        let id = id.unwrap();
+        let mut next = CommentStore::with_path(path.clone());
+        next.reload();
+        assert_eq!(unsent(&next), [id.as_str()]);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("unsent"));
+
+        // A riffnav from before the list deletes the comment and not its entry.
+        std::fs::remove_file(&path).unwrap();
+        next.reload();
+        assert!(next.unsent().is_empty());
+        next.update(|s| s.add(draft("f", 1, "other"))).unwrap();
+        assert!(!path.with_extension("unsent").exists());
+    }
+
+    /// An agent has read what it answers, and not necessarily the rest.
+    #[test]
+    fn an_answer_takes_only_what_it_answers_off_the_list() {
+        let mut store = CommentStore::disabled();
+        let root = store.add_own(draft("f", 1, "root"));
+        let asked = store.add_own(Comment {
+            reply_to: Some(root.clone()),
+            ..draft("f", 1, "and this?")
+        });
+        let newer = store.add_own(Comment {
+            reply_to: Some(root.clone()),
+            ..draft("f", 1, "written meanwhile")
+        });
+        store.answered(&asked);
+        assert_eq!(unsent(&store), [newer.as_str()]);
+        store.rewrite(&root, "root, edited");
+        store.answered(&root);
+        assert_eq!(unsent(&store), [newer.as_str(), root.as_str()]);
+    }
+
+    #[test]
+    fn an_edit_is_news_only_if_it_changes_something() {
+        let mut store = CommentStore::disabled();
+        let id = store.add_own(draft("f", 1, "text"));
+        assert!(store.rewrite(&id, "better"));
+        assert_eq!(
+            store.get(&id).unwrap().edited,
+            None,
+            "nobody knew the old one"
+        );
+        let sent = store.unsent().to_vec();
+        store.mark_sent(&sent);
+        assert!(store.unsent().is_empty());
+        assert!(store.rewrite(&id, "better"));
+        assert!(store.unsent().is_empty());
+        assert!(store.rewrite(&id, "best"));
+        assert!(store.unsent()[0].edited);
+        assert!(store.get(&id).unwrap().edited.is_some());
+        assert!(!store.rewrite("nope", "x"));
     }
 
     #[test]
