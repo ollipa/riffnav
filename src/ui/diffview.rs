@@ -36,7 +36,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, diff_width: u16) {
         side_by_side,
         theme: app.diff_theme,
     };
-    let built = app.cache.get(key).map(|r| {
+    let ready = app.cache.get(key);
+    let current = ready.is_some();
+    let render = ready.or_else(|| app.last_render(idx));
+    let built = render.map(|r| {
         let scroll = app
             .diff_scroll
             .min(r.height.saturating_sub(area.height.into()));
@@ -49,8 +52,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, diff_width: u16) {
         placeholder(frame, area, "  rendering…");
         return;
     };
-    app.diff_scroll = scroll;
-    app.cursor_on_screen = cursor_on_screen;
+    // An old render only fills in, and the new one takes the view over from it.
+    if current {
+        app.diff_scroll = scroll;
+        app.cursor_on_screen = cursor_on_screen;
+    }
 
     frame.render_widget(paragraph, area);
 

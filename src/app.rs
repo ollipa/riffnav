@@ -118,13 +118,6 @@ impl Direction {
     }
 }
 
-/// What the view was on: the render, or once that's gone, what it showed.
-enum ViewFrom {
-    Render(Arc<Rendered>),
-    /// The code at the top.
-    Top(Option<ViewTop>),
-}
-
 pub struct App {
     pub files: Vec<FileDiff>,
     pub rows: Vec<Row>,
@@ -202,7 +195,7 @@ pub struct App {
     cursor_screen_row: Option<u32>,
     /// What the scroll was last measured against, to carry the view over to the
     /// next render when the width or the layout changes.
-    view_from: Option<(Key, ViewFrom)>,
+    view_from: Option<(Key, Arc<Rendered>)>,
     /// Set when the view was carried over to a new render with the line cursor in
     /// view, for the draw to keep it there.
     keep_cursor: bool,
@@ -491,7 +484,6 @@ impl App {
         // On resize, drop renders made at the old width so the cache stays
         // bounded and the current file re-renders to the new width.
         if diff_width != self.last_width {
-            self.let_go_of_view_render();
             self.cache.clear();
             self.last_width = diff_width;
         }
@@ -599,22 +591,17 @@ impl App {
         let Some(now) = self.cache.shared(key) else {
             return;
         };
-        let Some((was, from)) = self.view_from.replace((key, ViewFrom::Render(now.clone()))) else {
+        let Some((was, from)) = self.view_from.replace((key, now.clone())) else {
             return;
         };
         if was.file == file && was != key {
-            let top = match &from {
-                ViewFrom::Render(old) => self.view_on(old),
-                ViewFrom::Top(top) => *top,
-            };
+            let top = self.view_on(&from);
             self.keep_cursor = self.comments_enabled() && self.cursor_on_screen;
             if let Some(scroll) = top.and_then(|top| now.scroll_to(top)) {
                 self.diff_scroll = scroll;
             }
         }
-        if let ViewFrom::Render(old) = from {
-            self.forget_render(old);
-        }
+        self.forget_render(from);
     }
 
     /// What `render` shows at the top at the current scroll, if not the top of the
@@ -625,22 +612,17 @@ impl App {
             .flatten()
     }
 
-    /// Keep only what the render the view is on shows, as a resize is about to
-    /// drop it from the cache and it can be big.
-    fn let_go_of_view_render(&mut self) {
-        let Some((key, ViewFrom::Render(render))) = &self.view_from else {
-            return;
-        };
-        let (key, render) = (*key, render.clone());
-        let top = self.view_on(&render);
-        self.view_from = Some((key, ViewFrom::Top(top)));
-        self.forget_render(render);
+    /// The render `file` was last shown in, to leave on screen while the one for a
+    /// new width, layout or theme is being made.
+    pub fn last_render(&self, file: usize) -> Option<&Rendered> {
+        let (key, render) = self.view_from.as_ref()?;
+        (key.file == file).then_some(render)
     }
 
     /// A reloaded diff keeps the scroll it had, rather than have it carried by line
     /// numbers that may now be other code.
     fn forget_view_render(&mut self) {
-        if let Some((_, ViewFrom::Render(render))) = self.view_from.take() {
+        if let Some((_, render)) = self.view_from.take() {
             self.forget_render(render);
         }
     }
