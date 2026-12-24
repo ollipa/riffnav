@@ -20,6 +20,8 @@ The commit that added this folder has syntect's files unchanged, so
   `parsing/ascii.rs` makes patterns smaller for lines that are all ASCII. Debug builds check
   every pattern this turns away against the full regex, so running one over real files is a
   good test of a change here.
+- `ParseState::continues_as` says whether two parsers would go on alike, so that the lines
+  both sides of a diff share are parsed once.
 
 `parse_line` can correct earlier lines (`ParseLineOutput::replayed`). riffnav ignores that:
 only syntaxes that use `branch` need it, and none of the ones here do.

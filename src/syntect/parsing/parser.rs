@@ -908,6 +908,25 @@ impl ParseState {
         }
     }
 
+    /// Whether `other` would parse every line to come as this does: the same state,
+    /// however many lines each took to get there. This is ours, not upstream's.
+    pub fn continues_as(&self, other: &ParseState) -> bool {
+        if self.stack != other.stack || self.branch_points.len() != other.branch_points.len() {
+            return false;
+        }
+        // Lines are only counted to tell how long ago a branch point was.
+        let shift = self.line_number.wrapping_sub(other.line_number);
+        if shift == 0 {
+            return self == other;
+        }
+        let mut other = other.clone();
+        other.line_number = self.line_number;
+        for point in &mut other.branch_points {
+            point.line_number = point.line_number.wrapping_add(shift);
+        }
+        *self == other
+    }
+
     /// Parses a single line of the file. Because of the way regex engines work you unfortunately
     /// have to pass in a single line contiguous in memory. This can be bad for really long lines.
     /// Sublime Text avoids this by just not highlighting lines that are too long (thousands of characters).

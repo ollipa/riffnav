@@ -164,8 +164,7 @@ pub fn line_classes(path: &str, lines: &[&str], wanted: Range<usize>) -> Vec<Vec
         return none();
     };
     let parse = AssertUnwindSafe(|| {
-        let cancelled = AtomicBool::new(false);
-        let new = highlight::seeds(language, lines, &[wanted.start], &cancelled).remove(0);
+        let new = highlight::seed(language, &lines[..wanted.start]);
         let header = Row {
             kind: RowKind::HunkHeader { new_start: 1 },
             old: None,

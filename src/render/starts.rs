@@ -22,12 +22,11 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 
 use twox_hash::XxHash3_128;
 
 use super::blobs::{Blob, read_blob};
-use super::highlight::{self, HunkStart, Parsing};
+use super::highlight::{self, Parsing, Stretch};
 use crate::diff::{self, FileDiff, Hunk, Row, RowKind};
 
 /// Files to remember the hunk starts of. Refreshing adds to these without
@@ -150,26 +149,12 @@ fn read(
     if !shows(&old, &stops, &rows) {
         return Some(no_starts);
     }
-    let (new, new_stops) = patched(&old, &stops, &hunks, &rows);
-
-    // The sides don't depend on each other, so neither waits for the other.
-    let (old, new) = thread::scope(|scope| {
-        let old = scope.spawn(|| highlight::seeds(syntax, &old, &stops, cancelled));
-        let new = highlight::seeds(syntax, &new, &new_stops, cancelled);
-        (old.join().unwrap_or_default(), new)
-    });
+    let stretches = stretches(&old, &stops, &hunks, &rows);
+    let starts = highlight::seeds(syntax, &stretches, cancelled);
     if cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    let (mut old, mut new) = (old.into_iter(), new.into_iter());
-    let starts = hunks.iter().map(|_| HunkStart {
-        old: old.next().flatten(),
-        new: new.next().flatten(),
-    });
-    Some(Parsing {
-        language,
-        starts: starts.collect(),
-    })
+    Some(Parsing { language, starts })
 }
 
 fn is_header(row: &Row) -> bool {
@@ -198,31 +183,38 @@ fn same_code(a: &str, b: &str) -> bool {
     a == b || code(a) == code(b)
 }
 
-/// The new side of the file, down to the last hunk, and how many of its lines
-/// come before each hunk. Those counts are taken here rather than from the hunks'
-/// headers, which also number any change a flag such as `-w` left out of the diff.
-fn patched<'a>(
+/// The file down to the last hunk, cut where each starts. The new side is the old
+/// one with the hunks' own lines put in, rather than counted out by their headers,
+/// which also number any change a flag such as `-w` left out of the diff.
+fn stretches<'a>(
     old: &[&'a str],
     stops: &[usize],
     hunks: &[Hunk],
     rows: &'a [Row],
-) -> (Vec<&'a str>, Vec<usize>) {
-    let mut new = Vec::with_capacity(old.len());
-    let mut new_stops = Vec::with_capacity(stops.len());
+) -> Vec<Stretch<'a>> {
+    let lines = |from: usize, to: usize| old.get(from..to).unwrap_or_default().to_vec();
+    let mut out = Vec::with_capacity(stops.len());
+    let mut above = Stretch::default();
     let mut at = 0;
     // What comes before the first header is nothing at all.
     let bodies = rows.split(is_header).skip(1);
-    for ((&stop, hunk), body) in stops.iter().zip(hunks).zip(bodies) {
-        new.extend(old.get(at..stop).unwrap_or_default());
-        new_stops.push(new.len());
-        new.extend(
-            body.iter()
-                .filter(|row| row.new.is_some())
-                .map(|row| row.text.as_str()),
-        );
+    for (((&stop, hunk), body), next) in stops
+        .iter()
+        .zip(hunks)
+        .zip(bodies)
+        .zip(stops.iter().skip(1).chain([&old.len()]))
+    {
+        above.both = lines(at, stop);
+        out.push(above);
         at = stop + hunk.old_len as usize;
+        let new = body.iter().filter(|row| row.new.is_some());
+        above = Stretch {
+            old: lines(stop, at.min(*next)),
+            new: new.map(|row| row.text.as_str()).collect(),
+            both: Vec::new(),
+        };
     }
-    (new, new_stops)
+    out
 }
 
 /// The old side's id in an `index abc123..def456 100644` line, as abbreviated as
@@ -246,7 +238,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::diff::parse;
-    use crate::render::highlight::{MAX_FILE_BYTES, MAX_LINE_BYTES, Run, highlight};
+    use crate::render::highlight::{HunkStart, MAX_FILE_BYTES, MAX_LINE_BYTES, Run, highlight};
     use crate::testing::Repo;
     use crate::theme::DiffTheme;
 

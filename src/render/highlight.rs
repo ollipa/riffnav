@@ -107,7 +107,7 @@ pub struct HunkStart {
 /// program that has its own.
 trait Paint {
     /// Where one side has got to.
-    type State;
+    type State: Clone + PartialEq;
     type Run;
     fn start(&self, stack: ScopeStack) -> Self::State;
     fn stack(state: &Self::State) -> &ScopeStack;
@@ -166,13 +166,14 @@ impl Paint for Classes {
 }
 
 /// One side of the diff's parser state.
+#[derive(Clone)]
 struct Side<S> {
     parser: ParseState,
     markdown: bool,
     state: S,
 }
 
-impl<S> Side<S> {
+impl<S: Clone + PartialEq> Side<S> {
     fn new<P: Paint<State = S>>(paint: &P, syntax: &SyntaxReference, seed: Option<&Seed>) -> Self {
         let (parser, stack) = match seed {
             Some(seed) => (seed.parser.clone(), seed.stack.clone()),
@@ -185,16 +186,27 @@ impl<S> Side<S> {
         }
     }
 
+    /// Whether every line to come would be parsed alike on both sides.
+    fn continues_as(&self, other: &Self) -> bool {
+        self.state == other.state && self.parser.continues_as(&other.parser)
+    }
+
+    /// The runs of the next line, and its tokens if it's one that `changed`, as
+    /// nothing asks for those of any other.
     fn line<P: Paint<State = S>>(
         &mut self,
         paint: &P,
         set: &SyntaxSet,
         text: &str,
+        changed: bool,
     ) -> Option<(Vec<P::Run>, Tokens)> {
         // The newline-aware syntaxes need each line terminated to match correctly.
         let line = format!("{text}\n");
         let ops = parse_line(&mut self.parser, self.markdown, &line, set)?;
-        let tokens = tokens::parsed(text, &line, P::stack(&self.state).clone(), &ops);
+        let tokens = match changed {
+            true => tokens::parsed(text, &line, P::stack(&self.state).clone(), &ops),
+            false => Tokens::default(),
+        };
         Some((paint.line(&mut self.state, text, &line, &ops), tokens))
     }
 }
@@ -275,7 +287,9 @@ fn parse<P: Paint>(
     };
     let set = &assets().syntaxes;
 
-    let mut old = Side::new(paint, syntax, None);
+    // The old side is only kept while it differs from the new one, which is mostly
+    // no longer than a change lasts. `None` is for no difference.
+    let mut old = None;
     let mut new = Side::new(paint, syntax, None);
     let mut hunks = parsing.starts.iter();
     for (at, row) in rows.iter().enumerate() {
@@ -284,30 +298,39 @@ fn parse<P: Paint>(
         }
         if let RowKind::HunkHeader { .. } = row.kind {
             let start = hunks.next();
-            old = Side::new(paint, syntax, start.and_then(|s| s.old.as_ref()));
-            new = Side::new(paint, syntax, start.and_then(|s| s.new.as_ref()));
+            let side = |seed: Option<&Seed>| Side::new(paint, syntax, seed);
+            old = Some(side(start.and_then(|s| s.old.as_ref())));
+            new = side(start.and_then(|s| s.new.as_ref()));
             continue;
         }
         if row.text.len() > MAX_LINE_BYTES {
             continue;
         }
         let parsed = match row.kind {
-            RowKind::Removed => old.line(paint, set, &row.text),
-            RowKind::Added => new.line(paint, set, &row.text),
-            // Context is on both sides, so both parsers have to see it. The two
-            // agree unless the change above altered how it parses, and then the
-            // post-image is the one that's true of the code now.
+            RowKind::Removed => {
+                let old = old.get_or_insert_with(|| new.clone());
+                old.line(paint, set, &row.text, true)
+            }
+            RowKind::Added => {
+                old.get_or_insert_with(|| new.clone());
+                new.line(paint, set, &row.text, true)
+            }
+            // Context is on both sides, so both parsers have to see it, unless they
+            // stand in the same place. The two agree unless the change above altered
+            // how it parses, and then the post-image is the one that's true of the
+            // code now.
             RowKind::Context => {
-                old.line(paint, set, &row.text);
-                new.line(paint, set, &row.text)
+                old = old.filter(|old| !old.continues_as(&new));
+                if let Some(old) = &mut old {
+                    old.line(paint, set, &row.text, false);
+                }
+                new.line(paint, set, &row.text, false)
             }
             RowKind::HunkHeader { .. } | RowKind::NoNewline => None,
         };
         if let Some((runs, tokens)) = parsed {
             out.runs[at] = runs;
-            if matches!(row.kind, RowKind::Removed | RowKind::Added) {
-                out.tokens[at] = tokens;
-            }
+            out.tokens[at] = tokens;
         }
     }
     out
@@ -356,34 +379,43 @@ pub fn language_with(
     })
 }
 
-/// The parser's state after each count of `lines` in `stops`, which ascend and
-/// stay within them, for handing to [`highlight`]. Nothing past the last stop is
-/// parsed. A stop of 0 needs no state. Comes back short once `cancelled` is set.
-///
-/// Lines are treated as in [`highlight`], so a hunk continues from exactly where
-/// parsing the whole file would have got to.
-pub fn seeds(
-    syntax: &SyntaxReference,
-    lines: &[&str],
-    stops: &[usize],
-    cancelled: &AtomicBool,
-) -> Vec<Option<Seed>> {
-    let set = &assets().syntaxes;
-    let mut parser = ParseState::new(syntax);
-    let markdown = is_markdown(syntax);
-    let mut stack = ScopeStack::new();
-    let mut parsed = lines.iter();
-    let mut at = 0;
-    let mut out = Vec::with_capacity(stops.len());
-    for &stop in stops {
-        for text in parsed.by_ref().take(stop.saturating_sub(at)) {
+/// Where a parser that colors nothing has got to in a file.
+#[derive(Clone)]
+struct Walk {
+    seed: Seed,
+    markdown: bool,
+}
+
+impl Walk {
+    fn new(syntax: &SyntaxReference) -> Self {
+        Self {
+            seed: Seed {
+                parser: ParseState::new(syntax),
+                stack: ScopeStack::new(),
+            },
+            markdown: is_markdown(syntax),
+        }
+    }
+
+    /// Whether every line to come would be parsed alike by both.
+    fn continues_as(&self, other: &Self) -> bool {
+        self.seed.stack == other.seed.stack && self.seed.parser.continues_as(&other.seed.parser)
+    }
+
+    /// Parse on through `lines`, stopping short once `cancelled` is set. Lines are
+    /// treated as in [`highlight`], so a hunk continues from exactly where parsing
+    /// the whole file would have got to.
+    fn on(&mut self, lines: &[&str], cancelled: &AtomicBool) {
+        let set = &assets().syntaxes;
+        let Seed { parser, stack } = &mut self.seed;
+        for text in lines {
             if cancelled.load(Ordering::Relaxed) {
-                return out;
+                return;
             }
             if text.len() > MAX_LINE_BYTES {
                 continue;
             }
-            let Some(ops) = parse_line(&mut parser, markdown, &format!("{text}\n"), set) else {
+            let Some(ops) = parse_line(parser, self.markdown, &format!("{text}\n"), set) else {
                 continue;
             };
             for (_, op) in &ops {
@@ -391,11 +423,85 @@ pub fn seeds(
                 let _ = stack.apply(op);
             }
         }
-        at = at.max(stop);
-        out.push((stop > 0).then(|| Seed {
-            parser: parser.clone(),
-            stack: stack.clone(),
-        }));
+    }
+}
+
+/// The parser's state after `lines`, for handing to [`highlight`], or `None` if
+/// there are none, which needs no state.
+pub fn seed(syntax: &SyntaxReference, lines: &[&str]) -> Option<Seed> {
+    let mut walk = Walk::new(syntax);
+    walk.on(lines, &AtomicBool::new(false));
+    (!lines.is_empty()).then_some(walk.seed)
+}
+
+/// The lines of a file down to the start of a hunk, from the end of the one above.
+#[derive(Debug, Default)]
+pub struct Stretch<'a> {
+    /// The lines of the hunk above, on each side.
+    pub old: Vec<&'a str>,
+    pub new: Vec<&'a str>,
+    /// The lines between the two hunks, which both sides have.
+    pub both: Vec<&'a str>,
+}
+
+/// Where the hunk after each of `stretches` starts, for handing to [`highlight`].
+/// Comes back short once `cancelled` is set.
+///
+/// The sides are only parsed apart for as long as a hunk leaves them different,
+/// which is mostly no further than its end.
+pub fn seeds(
+    syntax: &SyntaxReference,
+    stretches: &[Stretch],
+    cancelled: &AtomicBool,
+) -> Vec<HunkStart> {
+    /// Lines to look for the sides to meet again in, before giving up on it.
+    const MEETING: usize = 64;
+    let mut new = Walk::new(syntax);
+    // The old side, while it's any different.
+    let mut old: Option<Walk> = None;
+    let (mut old_lines, mut new_lines) = (0, 0);
+    let mut out = Vec::with_capacity(stretches.len());
+    for stretch in stretches {
+        let alike = stretch.old.iter().zip(&stretch.new);
+        let alike = match old {
+            None => alike.take_while(|(old, new)| old == new).count(),
+            Some(_) => 0,
+        };
+        new.on(&stretch.new[..alike], cancelled);
+        if stretch.old.len().max(stretch.new.len()) > alike {
+            let old = old.get_or_insert_with(|| new.clone());
+            old.on(&stretch.old[alike..], cancelled);
+            new.on(&stretch.new[alike..], cancelled);
+        }
+
+        let mut both = &stretch.both[..];
+        for _ in 0..MEETING {
+            old = old.filter(|old| !old.continues_as(&new));
+            let (Some(old), Some((line, rest))) = (&mut old, both.split_first()) else {
+                break;
+            };
+            old.on(&[line], cancelled);
+            new.on(&[line], cancelled);
+            both = rest;
+        }
+        match &mut old {
+            // The sides don't depend on each other, so neither waits for the other.
+            Some(old) if !both.is_empty() => thread::scope(|scope| {
+                scope.spawn(|| old.on(both, cancelled));
+                new.on(both, cancelled);
+            }),
+            _ => new.on(both, cancelled),
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return out;
+        }
+
+        old_lines += stretch.old.len() + stretch.both.len();
+        new_lines += stretch.new.len() + stretch.both.len();
+        out.push(HunkStart {
+            old: (old_lines > 0).then(|| old.as_ref().unwrap_or(&new).seed.clone()),
+            new: (new_lines > 0).then(|| new.seed.clone()),
+        });
     }
     out
 }
