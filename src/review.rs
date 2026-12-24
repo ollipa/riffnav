@@ -27,7 +27,7 @@ use twox_hash::XxHash3_128;
 
 use crate::comment::snapshot::Text;
 use crate::since::{Seen, same_blob};
-use crate::state::{self, DAY_SECS};
+use crate::state::{self, DAY_SECS, Scope};
 
 /// One reviewed file: enough to prune by age and to make the on-disk file
 /// human-readable when debugging.
@@ -110,8 +110,12 @@ impl ReviewStore {
 
     /// [`Self::load`] without the sweep, for a command that only looks.
     pub fn open(retention_days: u64) -> Self {
-        let (Some((repo, branch)), Some(root)) = (state::detect_scope(), state::dir("viewed"))
-        else {
+        Self::open_in(state::detect_scope(), retention_days)
+    }
+
+    /// [`Self::open`] for a scope already known.
+    pub fn open_in(scope: Option<Scope>, retention_days: u64) -> Self {
+        let (Some((repo, branch)), Some(root)) = (scope, state::dir("viewed")) else {
             return Self::disabled();
         };
         let mut store = Self {

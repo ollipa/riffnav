@@ -12,7 +12,8 @@ use crate::autodiff::Tree;
 use crate::diff::path;
 use crate::git;
 
-/// How often a running git is checked on, to stop it if the job was cancelled.
+/// How often a running git is checked on, to stop it if the job was cancelled. Oftener
+/// at first, as most are done within a millisecond.
 const GIT_POLL: Duration = Duration::from_millis(2);
 
 /// What reading a blob found.
@@ -57,12 +58,14 @@ pub(super) fn read_blob(repo: &Path, id: &str, cancelled: &AtomicBool) -> Option
 
 /// Wait for `done`, stopping `git` if `cancelled` gets set first.
 fn watch_git(git: &mut Child, cancelled: &AtomicBool, done: impl Fn() -> bool) {
+    let mut wait = GIT_POLL / 32;
     while !done() {
         if cancelled.load(Ordering::Relaxed) {
             let _ = git.kill();
             return;
         }
-        thread::sleep(GIT_POLL);
+        thread::sleep(wait);
+        wait = (wait * 2).min(GIT_POLL);
     }
 }
 

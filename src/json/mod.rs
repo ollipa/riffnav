@@ -22,6 +22,8 @@ use crate::config::Config;
 use crate::diff::FileDiff;
 use crate::review::ReviewStore;
 use crate::since::Seen;
+use crate::state;
+use overview::About;
 use view::View;
 
 const SCHEMA: u32 = 1;
@@ -116,10 +118,11 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
     let Some(repo) = crate::git::toplevel(Path::new(".")) else {
         return fail("not_a_repo", "not inside a git work tree");
     };
-    let load = |view: ViewArgs, since_viewed: bool| {
-        let view = View::load(view, &config, repo.clone())?;
+    let load = |only: Option<&str>, view: ViewArgs, since_viewed: bool| {
+        let scope = |_: Option<&str>| since_viewed.then(state::detect_scope).flatten();
+        let (view, scope) = View::load_beside(only, view, &config, repo.clone(), scope)?;
         match since_viewed {
-            true => view.since_viewed(&config),
+            true => view.since_viewed(&config, scope),
             false => Ok(view),
         }
     };
@@ -129,8 +132,10 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             split,
             if_changed,
         } => {
-            let view = View::load(view, &config, repo)?;
-            print(overview::overview(&view, &config, split, if_changed)?)
+            let (view, about) = View::load_beside(None, view, &config, repo, About::read)?;
+            print(overview::overview(
+                &view, about, &config, split, if_changed,
+            )?)
         }
         JsonCmd::Files {
             view,
@@ -145,7 +150,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             if rows.is_some() && paths.len() != 1 {
                 return fail("bad_request", "--rows takes a single path");
             }
-            let view = load(view, since_viewed)?;
+            let view = load(None, view, since_viewed)?;
             let wanted = content::Wanted {
                 syntax: !no_syntax,
                 copies,
@@ -164,7 +169,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             no_syntax,
             path,
         } => {
-            let view = load(view, since_viewed)?;
+            let view = load(Some(&path), view, since_viewed)?;
             print(lines::lines(
                 &view,
                 &path,
@@ -179,7 +184,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             max,
             query,
         } => {
-            let view = load(view, since_viewed)?;
+            let view = load(None, view, since_viewed)?;
             print(content::search(&view, &query, max))
         }
         JsonCmd::Comments {
@@ -189,13 +194,15 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
         } => match unsent {
             true => print(comments::unsent()?),
             false => {
-                let view = View::load(view, &config, repo)?;
-                print(comments::comments(&view, &config, if_changed)?)
+                let scope = |_: Option<&str>| state::detect_scope();
+                let (view, scope) = View::load_beside(None, view, &config, repo, scope)?;
+                print(comments::comments(&view, scope, &config, if_changed)?)
             }
         },
         JsonCmd::Comment(command) => match command {
             JsonCommentCmd::Add(mut args) => {
-                let view = View::load(std::mem::take(&mut args.view), &config, repo)?;
+                let view = std::mem::take(&mut args.view);
+                let view = View::load(Some(&args.path), view, &config, repo)?;
                 print(comments::add(&view, &config, &args)?)
             }
             JsonCommentCmd::Reply { to, body } => print(comments::reply(&config, &to, &body)?),
@@ -210,7 +217,7 @@ fn answer(args: JsonArgs, config: Option<&Path>) -> Result<Result<()>, Failure> 
             path,
             ..
         } => {
-            let view = View::load(view, &config, repo)?;
+            let view = View::load(Some(&path), view, &config, repo)?;
             print(viewed(&view, &config, &path, &hash, set)?)
         }
     })

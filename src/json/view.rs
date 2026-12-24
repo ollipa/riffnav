@@ -12,6 +12,7 @@ use crate::cli::ViewArgs;
 use crate::config::Config;
 use crate::diff::{self, FileDiff};
 use crate::git;
+use crate::parallel::both;
 use crate::tree;
 
 /// How a reply names what it shows, in the words the command line takes.
@@ -35,7 +36,30 @@ pub struct View {
 }
 
 impl View {
-    pub fn load(args: ViewArgs, config: &Config, repo: PathBuf) -> Result<Self, Failure> {
+    /// The view `args` ask for. For a command about the file `only`, if there's one, it
+    /// may hold just that file.
+    pub fn load(
+        only: Option<&str>,
+        args: ViewArgs,
+        config: &Config,
+        repo: PathBuf,
+    ) -> Result<Self, Failure> {
+        Self::load_beside(only, args, config, repo, |_| ()).map(|(view, ())| view)
+    }
+
+    /// [`Self::load`], with what `beside` asks git in the meantime, given the base.
+    /// The diff takes the longest, and little else has to wait for it.
+    pub fn load_beside<T: Send>(
+        only: Option<&str>,
+        args: ViewArgs,
+        config: &Config,
+        repo: PathBuf,
+        beside: impl FnOnce(Option<&str>) -> T + Send,
+    ) -> Result<(Self, T), Failure> {
+        let load = |git: &GitDiff| match only.and_then(|path| git.load_alone(path)) {
+            Some(text) => Ok(text),
+            None => git.load(),
+        };
         if let Some(rev) = &args.commit {
             let Some(id) = resolve(rev) else {
                 return fail("bad_revision", format!("no commit {rev}"));
@@ -46,30 +70,55 @@ impl View {
                 kind: "commit".to_string(),
                 commit: Some(id),
             };
-            let text = loaded(git.load())?;
             // The branch's base is still worth telling, to pick other views with.
-            return Ok(Self::new(repo, base(None, config)?, shown, git, &text));
+            let (text, (base, beside)) = both(
+                || load(&git),
+                || {
+                    let base = base(None, config);
+                    let beside = beside(base.as_ref().ok().and_then(|base| base.as_deref()));
+                    (base, beside)
+                },
+            );
+            let text = loaded(text)?;
+            return Ok((Self::new(repo, base?, shown, git, &text), beside));
         }
 
-        let base = base(args.base, config)?;
         let chosen = args.view.or(config.diff_source);
         let source = chosen.unwrap_or(DiffSource::Unstaged);
-        if !source.available(base.is_some()) {
-            return fail("no_base", "no base branch found to compare with");
-        }
-        let git = GitDiff::diff(source, base.clone(), vec![]);
-        let (git, text) = match chosen {
-            Some(_) => {
-                let text = loaded(git.load())?;
-                (git, text)
-            }
-            None => loaded(autodiff::load_or_fall_back(git))?,
+        let (mut git, text, base, beside) = if source.needs_base() {
+            let Some(base) = base(args.base, config)? else {
+                return fail("no_base", "no base branch found to compare with");
+            };
+            let git = GitDiff::diff(source, Some(base.clone()), vec![]);
+            let (text, beside) = both(|| load(&git), || beside(Some(&base)));
+            (git, text, Some(base), beside)
+        } else {
+            let git = GitDiff::diff(source, None, vec![]);
+            let (text, found) = both(
+                || match chosen {
+                    Some(_) => load(&git),
+                    // The view may turn out to be another.
+                    None => git.load(),
+                },
+                || {
+                    let base = base(args.base, config)?;
+                    let beside = beside(base.as_deref());
+                    Ok((base, beside))
+                },
+            );
+            let (base, beside) = found?;
+            (git, text, base, beside)
         };
+        let mut text = loaded(text)?;
+        git.base = base.clone();
+        if chosen.is_none() {
+            (git, text) = autodiff::fall_back(git, text);
+        }
         let shown = Shown {
             kind: git.plain_source().map(name).unwrap_or_default(),
             commit: None,
         };
-        Ok(Self::new(repo, base, shown, git, &text))
+        Ok((Self::new(repo, base, shown, git, &text), beside))
     }
 
     fn new(repo: PathBuf, base: Option<String>, shown: Shown, git: GitDiff, text: &str) -> Self {

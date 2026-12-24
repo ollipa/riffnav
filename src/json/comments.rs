@@ -21,7 +21,7 @@ use crate::comment::{Comment, CommentStore, Side};
 use crate::config::Config;
 use crate::diff::{self, FileDiff};
 use crate::herdr::{Attempt, DRAFT, SENDING, attempt, has_agent};
-use crate::state;
+use crate::state::{self, Scope};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -105,7 +105,11 @@ impl Note {
 
 /// The branch's comments, if there's somewhere to keep them.
 fn open() -> Result<CommentStore, Failure> {
-    let store = CommentStore::open();
+    open_in(state::detect_scope())
+}
+
+fn open_in(scope: Option<Scope>) -> Result<CommentStore, Failure> {
+    let store = CommentStore::open_in(scope);
     match store.path() {
         Some(_) => Ok(store),
         None => fail("store_failed", "no state directory to keep comments in"),
@@ -143,8 +147,13 @@ fn summary(store: &CommentStore) -> Unsent {
     }
 }
 
-pub fn comments(view: &View, config: &Config, known: Option<String>) -> Result<Comments, Failure> {
-    let mut store = open()?;
+pub fn comments(
+    view: &View,
+    scope: Option<Scope>,
+    config: &Config,
+    known: Option<String>,
+) -> Result<Comments, Failure> {
+    let mut store = open_in(scope)?;
     let unsent = summary(&store);
     let me = config.author();
     if follows(view) {

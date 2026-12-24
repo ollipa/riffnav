@@ -22,9 +22,9 @@ use std::thread;
 
 use anyhow::{Context, Result};
 
-use crate::diff::path;
+use crate::diff::{FileStatus, path};
 use crate::git;
-use crate::parallel;
+use crate::parallel::{self, both};
 
 /// Pin the `a/`…`b/` path prefixes the parser strips, whatever `diff.mnemonicPrefix` /
 /// `diff.noprefix` say. Otherwise paths keep a stray `i/`/`w/` prefix and `o` opens nothing.
@@ -94,7 +94,7 @@ impl DiffSource {
 
     /// Whether this view is measured against the base branch, and so can't be
     /// produced when none was detected.
-    fn needs_base(self) -> bool {
+    pub fn needs_base(self) -> bool {
         matches!(self, Self::All | Self::VsBase)
     }
 
@@ -323,18 +323,44 @@ impl GitDiff {
     /// own stderr.
     pub fn load(&self) -> Result<String> {
         let here = Path::new(".");
-        let tracked = run_git(&self.argv()?).map(|text| describe_unmerged(here, text));
-        if self.includes_untracked() {
+        let argv = self.argv()?;
+        let diff = || run_git(&argv).map(|text| describe_unmerged(here, text));
+        if !self.includes_untracked() {
+            return diff();
+        }
+        // The big diff is most of the wait, so what else has to be asked goes along.
+        thread::scope(|scope| {
+            let untracked = scope.spawn(|| untracked_diff(here));
+            let resolving = scope.spawn(|| self.against_a_commit() && resolving(here));
             // `git diff [HEAD]` fails on an unborn branch (no commits yet); treat
             // that as "no tracked changes" so untracked files still surface.
-            let mut tracked = tracked.unwrap_or_default();
-            if self.against_a_commit() {
+            let mut tracked = diff().unwrap_or_default();
+            if resolving.join().unwrap_or_default() {
                 tracked = add_missing_unmerged(here, tracked, None);
             }
-            Ok(tracked + &untracked_diff(here))
-        } else {
-            tracked
+            Ok(tracked + &untracked.join().unwrap_or_default())
+        })
+    }
+
+    /// The part of [`Self::load`]'s text about `path`, without diffing the rest. `None`
+    /// if that takes the whole diff to tell: a file that's new or gone can be half of a
+    /// rename. One that's on both sides, or untracked, never is.
+    pub fn load_alone(&self, path: &str) -> Option<String> {
+        let mut argv = self.argv().ok()?;
+        argv.extend(["--".to_string(), literal_pathspec(path)]);
+        let text = run_git(&argv).ok()?;
+        if text.trim().is_empty() {
+            let here = Path::new(".");
+            let untracked = self.includes_untracked() && is_untracked(here, path);
+            return untracked
+                .then(|| diff_against_devnull(&git::toplevel(here)?, path))
+                .flatten();
         }
+        let files = crate::diff::parse(&text);
+        let known = matches!(&files[..], [file] if file.status == FileStatus::Modified
+            && file.path() == path
+            && file.raw.starts_with("diff --git "));
+        known.then_some(text)
     }
 
     /// Re-run the diff for one `path`, or an empty string when it no longer differs.
@@ -351,7 +377,9 @@ impl GitDiff {
         argv.push("--".to_string());
         argv.push(literal_pathspec(path));
         match run_git(&argv).map(|text| describe_unmerged(here, text)) {
-            Ok(text) if self.against_a_commit() => Ok(add_missing_unmerged(here, text, Some(path))),
+            Ok(text) if self.against_a_commit() && resolving(here) => {
+                Ok(add_missing_unmerged(here, text, Some(path)))
+            }
             Ok(text) => Ok(text),
             // An unborn branch, as in `load`.
             Err(_) if self.includes_untracked() => Ok(String::new()),
@@ -380,8 +408,10 @@ pub fn in_repo() -> bool {
 /// `main` don't show up as its own work. Ties keep the remote candidate, which
 /// is what a pull request would compare against. `None` when neither resolves.
 pub fn detect_base() -> Option<String> {
-    let remote = git::text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]); // e.g. "origin/main"
-    let local = local_base();
+    let (remote, local) = both(
+        || git::text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]), // e.g. "origin/main"
+        local_base,
+    );
     match (remote, local) {
         (Some(remote), Some(local)) => Some(if merge_base_is_newer(&local, &remote) {
             local
@@ -397,29 +427,26 @@ pub fn detect_base() -> Option<String> {
 /// so it would render an empty diff — the common case being a local commit on
 /// `main` that hasn't been pushed, where `origin/main` is the useful base.
 fn local_base() -> Option<String> {
-    let head = git::text(&["rev-parse", "HEAD"]);
-    ["main", "master"]
-        .into_iter()
-        .find(|name| {
-            git::text(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{name}"),
-            ])
-            .is_some_and(|tip| Some(&tip) != head.as_ref())
-        })
-        .map(str::to_string)
+    const NAMES: [&str; 2] = ["main", "master"];
+    let tip = |name| {
+        let branch = format!("refs/heads/{name}");
+        git::text(&["rev-parse", "--verify", "--quiet", &branch])
+    };
+    let (head, tips) = both(
+        || git::text(&["rev-parse", "HEAD"]),
+        || both(|| tip(NAMES[0]), || tip(NAMES[1])),
+    );
+    let mut tips = NAMES.into_iter().zip([tips.0, tips.1]);
+    tips.find(|(_, tip)| tip.is_some() && *tip != head)
+        .map(|(name, _)| name.to_string())
 }
 
 /// Whether `cand`'s merge-base with `HEAD` is strictly newer than `other`'s, i.e.
 /// `other`'s merge-base is a proper ancestor of it. False when either merge-base
 /// can't be computed (unrelated histories), leaving the caller on its default.
 fn merge_base_is_newer(cand: &str, other: &str) -> bool {
-    let Some(cand_mb) = git::text(&["merge-base", cand, "HEAD"]) else {
-        return false;
-    };
-    let Some(other_mb) = git::text(&["merge-base", other, "HEAD"]) else {
+    let fork = |name| git::text(&["merge-base", name, "HEAD"]);
+    let (Some(cand_mb), Some(other_mb)) = both(|| fork(cand), || fork(other)) else {
         return false;
     };
     cand_mb != other_mb && git::ok(&["merge-base", "--is-ancestor", &other_mb, &cand_mb])
@@ -499,12 +526,17 @@ pub fn fallback_view(base: Option<&str>) -> Option<(DiffSource, String)> {
 /// than patched, so it names the view that's shown and re-running it repeats it.
 pub fn load_or_fall_back(git: GitDiff) -> Result<(GitDiff, String)> {
     let text = git.load()?;
+    Ok(fall_back(git, text))
+}
+
+/// `git` and its `text`, or [`fallback_view`] if that's nothing.
+pub fn fall_back(git: GitDiff, text: String) -> (GitDiff, String) {
     if text.trim().is_empty()
         && let Some((source, found)) = fallback_view(git.base.as_deref())
     {
-        return Ok((GitDiff::diff(source, git.base, vec![]), found));
+        return (GitDiff::diff(source, git.base, vec![]), found);
     }
-    Ok((git, text))
+    (git, text)
 }
 
 /// Pick a source adaptively and load it, for a caller that needs *some* view
@@ -625,12 +657,9 @@ fn describe_unmerged(dir: &Path, text: String) -> String {
 /// holds unmerged that the diff doesn't mention (only `only`, if given). Diffed
 /// against a commit, as `git diff HEAD` is, a file one side deleted and the other
 /// modified can match the commit and write nothing at all, so it would be missing.
-/// The index is only read while a merge, cherry-pick, revert or rebase is under
-/// way, which is the only time such a path can be there.
+/// Only called while git is [`resolving`], as it reads the whole index and no such
+/// path can be there otherwise.
 fn add_missing_unmerged(dir: &Path, mut text: String, only: Option<&str>) -> String {
-    if !resolving(dir) {
-        return text;
-    }
     let stages = unmerged_stages(dir);
     let files = crate::diff::parse(&text);
     let sides = files.iter().flat_map(|f| [&f.old_path, &f.new_path]);
@@ -731,7 +760,6 @@ fn devnull_args(path: &OsStr) -> Vec<&OsStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::FileStatus;
 
     /// The `git` arguments a view runs with, for assertions below.
     fn argv(source: DiffSource, extra: &[&str]) -> Vec<String> {

@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use twox_hash::XxHash3_128;
 
 use crate::git;
+use crate::parallel::both;
 
 pub const DAY_SECS: u64 = 86_400;
 
@@ -45,11 +46,17 @@ fn hash_hex(s: &str) -> String {
     format!("{:032x}", XxHash3_128::oneshot(s.as_bytes()))
 }
 
+/// A repository's top and a branch, which what's kept belongs to.
+pub type Scope = (String, String);
+
 /// The current repo's toplevel and branch, or `None` outside a repo. A detached
 /// HEAD has no branch, so it shares one repo-level bucket.
-pub fn detect_scope() -> Option<(String, String)> {
-    let repo = git::text(&["rev-parse", "--show-toplevel"])?;
-    let branch = git::text(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+pub fn detect_scope() -> Option<Scope> {
+    let (repo, branch) = both(
+        || git::text(&["rev-parse", "--show-toplevel"]),
+        || git::text(&["rev-parse", "--abbrev-ref", "HEAD"]),
+    );
+    let (repo, branch) = (repo?, branch.unwrap_or_default());
     let branch = if branch.is_empty() || branch == "HEAD" {
         "(detached)".to_string()
     } else {

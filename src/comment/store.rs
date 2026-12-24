@@ -23,7 +23,7 @@ use twox_hash::XxHash3_128;
 
 use super::snapshot::Snapshots;
 use super::unsent::{self, Mailbox, Unsent};
-use crate::state::{self, DAY_SECS};
+use crate::state::{self, DAY_SECS, Scope};
 
 /// Which side of the diff a comment hangs on. A comment on a removed line
 /// anchors to `Old`; on an added or context line, to `New`.
@@ -147,6 +147,8 @@ pub struct CommentStore {
     /// way [`Self::threads`] places them. Rebuilt on every change, since the
     /// tree asks for it per row per frame.
     counts: HashMap<String, usize>,
+    /// Where each id is in `comments`, rebuilt along with the counts.
+    places: HashMap<String, usize>,
     /// The file snapshots comments are anchored against.
     snapshots: Snapshots,
     dirty: bool,
@@ -164,6 +166,7 @@ impl CommentStore {
             comments: Vec::new(),
             unsent: Vec::new(),
             counts: HashMap::new(),
+            places: HashMap::new(),
             snapshots: Snapshots::memory(),
             dirty: false,
         }
@@ -189,8 +192,12 @@ impl CommentStore {
 
     /// [`Self::load`] without the sweep, for a command that only looks.
     pub fn open() -> Self {
-        let (Some((repo, branch)), Some(root)) = (state::detect_scope(), state::dir("comments"))
-        else {
+        Self::open_in(state::detect_scope())
+    }
+
+    /// [`Self::open`] for a scope already known.
+    pub fn open_in(scope: Option<Scope>) -> Self {
+        let (Some((repo, branch)), Some(root)) = (scope, state::dir("comments")) else {
             return Self::disabled();
         };
         let mut store = Self {
@@ -316,21 +323,26 @@ impl CommentStore {
     }
 
     pub fn get(&self, id: &str) -> Option<&Comment> {
-        self.comments.iter().find(|c| c.id == id)
+        self.comments.get(*self.places.get(id)?)
     }
 
     pub fn snapshots(&self) -> &Snapshots {
         &self.snapshots
     }
 
-    /// Change the comment with `id` in place, saying whether there was one.
+    /// Change the comment with `id` in place, but not what it replies to, saying whether
+    /// there was one.
     pub fn edit(&mut self, id: &str, f: impl FnOnce(&mut Comment)) -> bool {
         let Some(c) = self.comments.iter_mut().find(|c| c.id == id) else {
             return false;
         };
+        let file = c.file.clone();
         f(c);
+        let moved = c.file != file;
         self.dirty = true;
-        self.recount();
+        if moved {
+            self.recount();
+        }
         true
     }
 
@@ -423,8 +435,12 @@ impl CommentStore {
         self.dirty = true;
     }
 
-    /// Rebuild [`Self::counts`] after the comments changed.
+    /// Rebuild [`Self::counts`] and [`Self::places`] after the comments changed.
     fn recount(&mut self) {
+        self.places.clear();
+        for (at, c) in self.comments.iter().enumerate() {
+            self.places.entry(c.id.clone()).or_insert(at);
+        }
         let mut counts: HashMap<String, usize> = HashMap::new();
         for c in &self.comments {
             *counts.entry(self.file_of(c).to_string()).or_default() += 1;

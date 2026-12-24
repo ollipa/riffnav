@@ -13,6 +13,7 @@ use crate::diff::FileDiff;
 use crate::parallel;
 use crate::review::{Earlier, ReviewStore};
 use crate::since::{NO_BLOB, as_shown, carry, compare, same_blob, sides};
+use crate::state::Scope;
 
 /// A file as it was when marked viewed, compared with what it is now.
 pub struct Compared {
@@ -135,11 +136,11 @@ pub struct Original {
 impl View {
     /// Have the view hold the comparisons in place of its files. Those with none are
     /// left out.
-    pub fn since_viewed(mut self, config: &Config) -> Result<Self, Failure> {
+    pub fn since_viewed(mut self, config: &Config, scope: Option<Scope>) -> Result<Self, Failure> {
         if self.shown.commit.is_some() {
             return fail("bad_request", "--since-viewed doesn't go with --commit");
         }
-        let review = ReviewStore::open(config.review_retention_days);
+        let review = ReviewStore::open_in(scope, config.review_retention_days);
         let compared = compared(&self, &review);
         let mut since = Since {
             files: Vec::new(),

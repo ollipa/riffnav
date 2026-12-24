@@ -14,9 +14,11 @@ use crate::autodiff::DiffSource;
 use crate::comment::CommentStore;
 use crate::config::Config;
 use crate::diff::{self, FileDiff, FileStatus, RowKind, RowWalk};
+use crate::git;
+use crate::parallel::{self, both};
 use crate::render::{MoveIndex, splits};
 use crate::review::ReviewStore;
-use crate::{git, parallel};
+use crate::state::{self, Scope};
 
 /// Commits of the branch to list.
 const MAX_COMMITS: usize = 200;
@@ -104,14 +106,34 @@ struct Hunk {
     split_rows: Option<usize>,
 }
 
+/// What the overview has that isn't in the diff.
+pub struct About {
+    scope: Option<Scope>,
+    branch: Option<String>,
+    commits: Vec<Commit>,
+}
+
+impl About {
+    pub fn read(base: Option<&str>) -> Self {
+        let name = || git::text(&["symbolic-ref", "--short", "--quiet", "HEAD"]);
+        let ((scope, branch), commits) = both(|| both(state::detect_scope, name), || commits(base));
+        Self {
+            scope,
+            branch,
+            commits,
+        }
+    }
+}
+
 pub fn overview(
     view: &View,
+    about: About,
     config: &Config,
     split: bool,
     known: Option<String>,
 ) -> Result<Overview, Failure> {
-    let review = ReviewStore::open(config.review_retention_days);
-    let comments = CommentStore::open();
+    let review = ReviewStore::open_in(about.scope.clone(), config.review_retention_days);
+    let comments = CommentStore::open_in(about.scope);
     let moves = split.then(|| MoveIndex::build(&view.files));
     let moves = moves.unwrap_or_default();
     let numbered: Vec<(usize, &FileDiff)> = view.files.iter().enumerate().collect();
@@ -129,7 +151,7 @@ pub fn overview(
     });
     let body = Body {
         repo: view.repo.to_string_lossy().into_owned(),
-        branch: git::text(&["symbolic-ref", "--short", "--quiet", "HEAD"]),
+        branch: about.branch,
         base: view.base.clone(),
         view: view.shown.clone(),
         views: DiffSource::CYCLE
@@ -138,7 +160,7 @@ pub fn overview(
                 available: source.available(view.base.is_some()),
             })
             .into(),
-        commits: commits(view.base.as_deref()),
+        commits: about.commits,
         tab_width: config.tab_width,
         files: files.collect(),
     };
@@ -309,12 +331,9 @@ impl Header {
 
 /// The branch's own commits, newest first, or the latest ones if it has none.
 fn commits(base: Option<&str>) -> Vec<Commit> {
-    let own = base.map(|base| log(&format!("{base}..HEAD"), MAX_COMMITS));
-    let own = own.unwrap_or_default();
-    match own.is_empty() {
-        true => log("HEAD", RECENT_COMMITS),
-        false => own,
-    }
+    let own = || base.map(|base| log(&format!("{base}..HEAD"), MAX_COMMITS));
+    let (own, recent) = both(own, || log("HEAD", RECENT_COMMITS));
+    own.filter(|own| !own.is_empty()).unwrap_or(recent)
 }
 
 fn log(range: &str, max: usize) -> Vec<Commit> {
