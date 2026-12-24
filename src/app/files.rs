@@ -170,15 +170,16 @@ impl App {
             Some(f) => f.query.clone(),
             None => return,
         };
-        let matches: Vec<usize> = if query.is_empty() {
+        let matches: Vec<usize> = if query.trim().is_empty() {
             (0..self.files.len()).collect()
         } else {
+            let query = fuzzy::Query::new(&query);
             let mut scored: Vec<_> = self
                 .files
                 .iter()
                 .enumerate()
                 .filter_map(|(i, f)| {
-                    let score = fuzzy::score(f.path(), &query)?;
+                    let score = query.score(f.path())?;
                     // Of equally good ones, the shorter path is matched more of.
                     Some(((Reverse(score), f.path().len()), i))
                 })

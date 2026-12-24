@@ -1,84 +1,127 @@
 //! Fuzzy matching of file paths, for the file finder.
 //!
 //! A path matches when it has the query's letters in order. The score says how
-//! likely it's the one meant: letters that start a word, follow each other or are in
-//! the file's name count for more, and skipped ones between them count against it.
+//! likely it's the one meant: letters that follow each other or start a word count for
+//! more, as does ending in the file's name, and skipped letters count against it.
+//!
+//! What should win, in this order: letters in a row over the same ones scattered, the
+//! start of a word over the middle of one, and the file's name over its folders.
 
 const MATCH: i32 = 16;
-/// Per letter in the file's name rather than its folders.
-const IN_NAME: i32 = 4;
+/// For following the previous match directly. It has to be more than skipping to the
+/// start of the file's name can gain (`NAME_START - GAP + IN_NAME`), or `api` finds
+/// `app/index.ts` before `api/users.ts`.
+const CONSECUTIVE: i32 = 14;
 const NAME_START: i32 = 12;
 const WORD_START: i32 = 8;
-/// For following the previous match directly. More than [`WORD_START`], so a run of
-/// letters beats the same ones scattered over the starts of words.
-const CONSECUTIVE: i32 = 10;
+/// Once, for a match that ends in the file's name. Less than [`WORD_START`], or
+/// `search` finds `research.rs` before `search/mod.rs`.
+const IN_NAME: i32 = 4;
 /// For the first letter skipped between two matches, and for each one after it.
 const GAP: i32 = 3;
 const GAP_MORE: i32 = 1;
 
-/// How well `path` matches `query`, higher being better, or `None` if it doesn't.
-/// Case only counts if the query has a capital, and spaces in it never do.
-pub fn score(path: &str, query: &str) -> Option<i32> {
-    let exact = query.chars().any(char::is_uppercase);
-    let fold = |c: char| match exact {
-        true => c,
-        false => c.to_lowercase().next().unwrap_or(c),
-    };
-    let query: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(fold)
-        .collect();
-    let path: Vec<char> = path.chars().collect();
-    let name = path.iter().rposition(|&c| c == '/').map_or(0, |at| at + 1);
+/// What's typed in the finder, ready to score paths against.
+pub struct Query {
+    letters: Vec<char>,
+    /// Whether case counts, which it does once the query has a capital.
+    exact: bool,
+}
 
-    // The best score of the query so far with its last letter matched at each place.
-    let mut ends: Option<Vec<Option<i32>>> = None;
-    for wanted in query {
-        let mut next = vec![None; path.len()];
-        // The best of those ending before the previous letter, less the gap to here.
-        let mut across: Option<i32> = None;
-        for (at, &c) in path.iter().enumerate() {
-            let before = match &ends {
-                None => Some(0),
-                Some(ends) => {
-                    let skipped = at.checked_sub(2).and_then(|k| ends[k]).map(|s| s - GAP);
-                    across = across.map(|s| s - GAP_MORE).max(skipped);
-                    let next_to = at.checked_sub(1).and_then(|k| ends[k]);
-                    across.max(next_to.map(|s| s + CONSECUTIVE))
-                }
-            };
-            if fold(c) == wanted {
-                next[at] = before.map(|s| s + worth(&path, name, at));
+impl Query {
+    /// Spaces in `text` are left out.
+    pub fn new(text: &str) -> Self {
+        let exact = text.chars().any(char::is_uppercase);
+        let letters = text.chars().filter(|c| !c.is_whitespace());
+        Self {
+            letters: letters.map(|c| fold(c, exact)).collect(),
+            exact,
+        }
+    }
+
+    /// How well `path` matches, higher being better, or `None` if it doesn't.
+    pub fn score(&self, path: &str) -> Option<i32> {
+        // Most paths don't match, so find that out before anything is allocated.
+        let mut rest = path.chars();
+        let fits = |&wanted: &char| rest.any(|c| fold(c, self.exact) == wanted);
+        if !self.letters.iter().all(fits) {
+            return None;
+        }
+
+        let path: Vec<char> = path.chars().collect();
+        let name = path.iter().rposition(|&c| c == '/').map_or(0, |at| at + 1);
+        let dot = path.iter().rposition(|&c| c == '.');
+        let extension = dot.filter(|&at| at > name).map(|at| at + 1);
+        let places: Vec<(char, i32)> = (0..path.len())
+            .map(|at| {
+                (
+                    fold(path[at], self.exact),
+                    worth(&path, name, extension, at),
+                )
+            })
+            .collect();
+
+        let Some((&first, others)) = self.letters.split_first() else {
+            return Some(0);
+        };
+        // The best score of the query so far with its last letter matched at each place.
+        let start = |&(c, worth): &(char, i32)| if c == first { worth } else { NEVER };
+        let mut ends: Vec<i32> = places.iter().map(start).collect();
+        for &wanted in others {
+            // The best of those ending before the previous place, less the gap to here.
+            let mut across = NEVER;
+            let mut previous = NEVER;
+            for (end, &(c, worth)) in ends.iter_mut().zip(&places) {
+                let before = across.max(previous + CONSECUTIVE);
+                across = (across - GAP_MORE).max(previous - GAP);
+                previous = *end;
+                *end = if c == wanted { before + worth } else { NEVER };
             }
         }
-        // Most paths fall out here, early.
-        next.iter().flatten().next()?;
-        ends = Some(next);
-    }
-    match ends {
-        None => Some(0),
-        Some(ends) => ends.into_iter().flatten().max(),
+        let ends = ends.into_iter().enumerate();
+        ends.map(|(at, score)| if at >= name { score + IN_NAME } else { score })
+            .max()
     }
 }
 
-/// What matching the letter at `at` is worth by where it is.
-fn worth(path: &[char], name: usize, at: usize) -> i32 {
+/// Stands for no match. Far below any score, and far enough from the lowest number
+/// for the points of a long path to be added and taken away.
+const NEVER: i32 = i32::MIN / 2;
+
+fn fold(c: char, exact: bool) -> char {
+    match exact {
+        true => c,
+        false if c.is_ascii() => c.to_ascii_lowercase(),
+        false => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+/// What matching the letter at `at` is worth by where it is. The extension isn't a word:
+/// `json` is more likely to mean the folder than every `.json` file.
+fn worth(path: &[char], name: usize, extension: Option<usize>, at: usize) -> i32 {
+    let c = path[at];
     let starts_word = at.checked_sub(1).is_none_or(|before| {
-        let (before, c) = (path[before], path[at]);
-        !before.is_alphanumeric() || (before.is_lowercase() && c.is_uppercase())
+        let before = path[before];
+        // In `HTMLParser`, the last capital in a row starts the next word.
+        let ends_capitals = || path.get(at + 1).is_some_and(|next| next.is_lowercase());
+        !before.is_alphanumeric()
+            || (c.is_uppercase() && (!before.is_uppercase() || ends_capitals()))
     });
-    let start = match at == name {
-        true => NAME_START,
-        false if starts_word => WORD_START,
-        false => 0,
-    };
-    MATCH + start + if at >= name { IN_NAME } else { 0 }
+    MATCH
+        + match starts_word {
+            _ if at == name => NAME_START,
+            true if Some(at) != extension => WORD_START,
+            _ => 0,
+        }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn score(path: &str, query: &str) -> Option<i32> {
+        Query::new(query).score(path)
+    }
 
     /// `better` ranks above `worse` for `query`.
     fn prefers(query: &str, better: &str, worse: &str) {
@@ -115,6 +158,15 @@ mod tests {
     #[test]
     fn the_likelier_file_scores_higher() {
         prefers("search", "src/app/search.rs", "src/search/mod.rs");
+        prefers("search", "src/search/mod.rs", "src/research.rs");
+        prefers("git", "src/git/mod.rs", "src/digit.rs");
+        prefers("api", "src/api/users.ts", "src/app/index.ts");
+        prefers("lib", "src/lib/users.ts", "src/list/button.ts");
+        prefers("db", "src/db/users.ts", "src/dir/button.ts");
+        prefers("file", "src/users/userprofile.ts", "profile/index.ts");
+        prefers("json", "src/json/mod.rs", "package.json");
+        prefers("client", "src/OAuth2Client.ts", "src/client/index.ts");
+        prefers("parser", "src/HTMLParser.ts", "src/parser/a.ts");
         prefers("app", "src/app.rs", "src/app/keys.rs");
         prefers("files", "src/app/files.rs", "src/forge/profiles.rs");
         prefers("button", "src/Button.tsx", "test/speak-button.test.tsx");
