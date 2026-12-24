@@ -1,11 +1,13 @@
 //! The file tree: selection, folders, and the file finder.
 
+use std::cmp::Reverse;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fuzzy_matcher::FuzzyMatcher;
 
 use super::prefetch::By;
 use super::{App, Direction};
 use crate::diff::FileStatus;
+use crate::fuzzy;
 use crate::tree::{self, Row, RowKind};
 
 /// State of the fuzzy file-finder overlay.
@@ -171,13 +173,17 @@ impl App {
         let matches: Vec<usize> = if query.is_empty() {
             (0..self.files.len()).collect()
         } else {
-            let mut scored: Vec<(i64, usize)> = self
+            let mut scored: Vec<_> = self
                 .files
                 .iter()
                 .enumerate()
-                .filter_map(|(i, f)| self.matcher.fuzzy_match(f.path(), &query).map(|s| (s, i)))
+                .filter_map(|(i, f)| {
+                    let score = fuzzy::score(f.path(), &query)?;
+                    // Of equally good ones, the shorter path is matched more of.
+                    Some(((Reverse(score), f.path().len()), i))
+                })
                 .collect();
-            scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+            scored.sort_by_key(|&(rank, _)| rank);
             scored.into_iter().map(|(_, i)| i).collect()
         };
         if let Some(f) = self.finder.as_mut() {

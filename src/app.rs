@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, KeyEvent};
-use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -237,7 +236,6 @@ pub struct App {
     /// A comment handed off from the composer to `$EDITOR` (`Ctrl-O`), run once
     /// the event loop regains the terminal.
     pending_comment: Option<PendingComment>,
-    matcher: SkimMatcherV2,
     nodes: Vec<Node>,
     collapsed: HashSet<String>,
     last_width: u16,
@@ -340,7 +338,6 @@ impl App {
             confirm_delete: None,
             composer: None,
             pending_comment: None,
-            matcher: SkimMatcherV2::default(),
             nodes,
             collapsed,
             last_width: 0,

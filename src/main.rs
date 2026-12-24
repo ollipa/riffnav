@@ -16,6 +16,7 @@ mod comment;
 mod config;
 mod diff;
 mod forge;
+mod fuzzy;
 mod git;
 mod herdr;
 mod icons;
