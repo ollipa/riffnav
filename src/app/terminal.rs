@@ -1,8 +1,11 @@
 //! Terminal modes riffnav turns on and off, and panics on other threads.
 
-use std::sync::{Mutex, PoisonError};
+use std::fs::File;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 use std::{panic, thread};
 
+use crossterm::event;
 use ratatui::DefaultTerminal;
 
 /// Button presses (wheel ticks included) plus motion *while a button is held*,
@@ -57,6 +60,29 @@ pub(super) fn disable_enhanced_keys() {
 /// Whether we have a keyboard-enhancement stack entry to pop, so handing the
 /// terminal back never pops a mode we never pushed.
 static ENHANCED_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `event::poll`, without its busy loop. On Linux crossterm rounds what's left of
+/// `wait` down to whole milliseconds, and spins through the last of them, so this
+/// does the waiting itself and only asks crossterm what came in.
+pub(super) fn poll_event(wait: Duration) -> std::io::Result<bool> {
+    /// Long enough for crossterm to look, as it doesn't with no time at all.
+    const LOOK: Duration = Duration::from_micros(20);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        static TTY: LazyLock<Option<File>> = LazyLock::new(|| File::open("/dev/tty").ok());
+
+        if let (Some(tty), Ok(timeout)) = (&*TTY, Timespec::try_from(wait)) {
+            if event::poll(LOOK)? {
+                return Ok(true);
+            }
+            // A resize interrupts it, and crossterm is asked about that too.
+            let _ = poll(&mut [PollFd::new(tty, PollFlags::IN)], Some(&timeout));
+            return event::poll(LOOK);
+        }
+    }
+    event::poll(wait.max(LOOK))
+}
 
 fn write_stdout(bytes: &[u8]) {
     use std::io::Write;

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, KeyEvent};
+use crossterm::event::KeyEvent;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -49,7 +49,7 @@ use self::notify::Outbox;
 use self::prefetch::{By, Heading, Prefetched};
 use self::terminal::{
     disable_enhanced_keys, disable_mouse, enable_enhanced_keys, enable_mouse, init_terminal,
-    report_background_panics,
+    poll_event, report_background_panics,
 };
 
 const MIN_DIFF_WIDTH: u16 = 20;
@@ -461,12 +461,13 @@ impl App {
             let last_draw = Instant::now();
             self.start_copies();
 
-            self.wait_for_event()?;
+            // Waking up only to look at the stores is no reason to draw again.
+            while !self.wait_for_event()? {}
             // Apply buffered input until the frame budget (`FRAME_MIN`) elapses or
             // input goes quiet, then redraw once. Quitting/editor break out at once.
             while !self.quit && self.pending_editor.is_none() {
                 let remaining = FRAME_MIN.saturating_sub(last_draw.elapsed());
-                if remaining.is_zero() || !event::poll(remaining)? {
+                if remaining.is_zero() || !poll_event(remaining)? {
                     break;
                 }
                 self.handle_event()?;
@@ -663,7 +664,10 @@ impl App {
 
     /// Blocks for the next event, bounded by [`App::idle_timeout`]. While a render
     /// is running it also looks for that between keys, and returns when one lands.
-    fn wait_for_event(&mut self) -> Result<()> {
+    /// Whether there may be something new to draw.
+    fn wait_for_event(&mut self) -> Result<bool> {
+        let only_watching = self.only_watching();
+        let mut acted = true;
         let deadline = self.idle_timeout().map(|timeout| Instant::now() + timeout);
         loop {
             let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -673,20 +677,28 @@ impl App {
                 self.handle_event()?;
                 break;
             };
-            if event::poll(slice)? {
+            if poll_event(slice)? {
                 self.handle_event()?;
                 break;
             }
-            if self.cache.collect() || left.is_some_and(|left| left <= slice) {
+            if self.cache.collect() {
+                break;
+            }
+            if left.is_some_and(|left| left <= slice) {
+                acted = false;
                 break;
             }
         }
         self.expire_status();
         self.drain_review_sync();
-        self.poll_comments();
-        self.poll_review();
+        let news = self.poll_comments() | self.poll_review();
         self.drain_delivery();
-        Ok(())
+        Ok(acted || news || !only_watching)
+    }
+
+    /// Whether the stores are all that [`App::idle_timeout`] has the wait wake up for.
+    fn only_watching(&self) -> bool {
+        self.idle_timeout() == Some(COMMENT_POLL) && !self.sending()
     }
 
     /// How long the input wait may block, or `None` to block until a key: work that

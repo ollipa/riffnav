@@ -148,15 +148,17 @@ impl App {
     /// Reload the store when the watcher reports the file changed, so a note an
     /// agent just wrote appears here. Also fires after our own save, where the
     /// reload is a harmless no-op beyond one re-splice.
-    pub(super) fn poll_comments(&mut self) {
+    /// Whether it did.
+    pub(super) fn poll_comments(&mut self) -> bool {
         if !self.comment_watch.as_ref().is_some_and(StoreWatch::changed) {
-            return;
+            return false;
         }
         let new = self.reload_comments();
         self.follow_code(false);
         if let Some(new) = new {
             self.set_status(format!("💬 {new} new comment(s)"));
         }
+        true
     }
 
     /// The spliced comment block the cursor is inside, if any.
