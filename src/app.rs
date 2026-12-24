@@ -34,6 +34,7 @@ use crate::diff::FileDiff;
 use crate::forge::{Forge, ReviewSync};
 use crate::herdr::Herdr;
 use crate::icons::IconStyle;
+use crate::parallel;
 use crate::render::{Key, RenderCache, Rendered, Request, ViewTop, WAIT};
 use crate::review::ReviewStore;
 use crate::session::Session;
@@ -261,10 +262,7 @@ pub struct App {
 
 impl App {
     pub fn new(files: Vec<FileDiff>, side_by_side: bool, cfg: &Config) -> Self {
-        let file_hashes = files
-            .iter()
-            .map(|f| crate::review::file_hash(&f.raw))
-            .collect();
+        let file_hashes = parallel::map(&files, |f| crate::review::file_hash(&f.raw));
         let nodes = tree::build(&files);
         let collapsed = tree::initial_collapsed(&nodes, cfg.open_depth);
         let rows = tree::flatten(&nodes, &collapsed);

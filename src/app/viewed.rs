@@ -38,8 +38,8 @@ impl App {
         self.review = ReviewStore::load(retention_days);
         // Carry over marks made before the hash stopped counting context. The
         // diff is at git's default context here, as it was when they were made.
-        let hashes = self.files.iter().zip(&self.file_hashes);
-        let hashes = hashes.map(|(f, hash)| (crate::review::legacy_file_hash(&f.raw), *hash));
+        let legacy = crate::parallel::map(&self.files, |f| crate::review::legacy_file_hash(&f.raw));
+        let hashes = legacy.into_iter().zip(self.file_hashes.iter().copied());
         self.review.rekey(hashes.collect());
         self.review_watch = self.review.path().and_then(StoreWatch::new);
         // Resume on the first file still needing review, not the top of the list.

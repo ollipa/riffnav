@@ -230,13 +230,11 @@ fn viewed_mutation(viewed: bool) -> &'static str {
     }
 }
 
-/// Whether the `gh` CLI is callable on PATH.
+/// Whether there's a `gh` on PATH. Only looked for, as running it to ask its
+/// version would hold up the first frame longer than everything else here.
 fn gh_available() -> bool {
-    Command::new("gh")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("gh").is_file()))
 }
 
 /// The host of the current branch's remote, lowercased, or `None` when it can't

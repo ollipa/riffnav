@@ -117,7 +117,7 @@ impl Session {
             source: source.to_string(),
             base,
             follows: false,
-            files: files.iter().map(describe).collect(),
+            files: crate::parallel::map(files, describe),
         }
     }
 

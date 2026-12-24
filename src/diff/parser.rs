@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::io::Write;
 
 use super::model::{FileDiff, FileStatus, Hunk};
 use super::path;
@@ -187,7 +188,8 @@ pub fn change_identity(raw: &str) -> Vec<u8> {
         let removed = marks.contains('-');
         if after_change {
             let at = if removed && !combined { old } else { new };
-            out.extend_from_slice(format!("{marks}{at}:{text}\n").as_bytes());
+            // Writing to a `Vec` can't fail.
+            let _ = writeln!(out, "{marks}{at}:{text}");
         }
         if !marks.contains('+') {
             old += 1;

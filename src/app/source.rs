@@ -3,6 +3,7 @@
 use super::{App, CONTEXT_STEP};
 use crate::autodiff::{DiffSource, GitDiff};
 use crate::diff::FileDiff;
+use crate::parallel;
 use crate::tree::{self, RowKind};
 
 impl App {
@@ -203,11 +204,7 @@ impl App {
         let resume = self.search_resume();
 
         self.files = files;
-        self.file_hashes = self
-            .files
-            .iter()
-            .map(|f| crate::review::file_hash(&f.raw))
-            .collect();
+        self.file_hashes = parallel::map(&self.files, |f| crate::review::file_hash(&f.raw));
         self.nodes = tree::build(&self.files);
         self.rows = tree::flatten(&self.nodes, &self.collapsed);
         self.cache.clear();

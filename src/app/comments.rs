@@ -63,7 +63,7 @@ impl App {
     /// as for notes another process just wrote: saving those could undo what a
     /// window on another view of the branch saved, and that one would answer.
     pub(super) fn follow_code(&mut self, save: bool) {
-        if !self.comments_on || !self.follows_code() {
+        if !self.comments_on || !self.follows_code() || self.comments.all().is_empty() {
             return;
         }
         let current = Self::current_code(&self.files, &mut self.blobs);
