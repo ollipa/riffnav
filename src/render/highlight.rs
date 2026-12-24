@@ -170,6 +170,7 @@ impl Paint for Classes {
 /// One side of the diff's parser state.
 struct Side<S> {
     parser: ParseState,
+    markdown: bool,
     state: S,
 }
 
@@ -181,6 +182,7 @@ impl<S> Side<S> {
         };
         Self {
             parser,
+            markdown: is_markdown(syntax),
             state: paint.start(stack),
         }
     }
@@ -193,10 +195,54 @@ impl<S> Side<S> {
     ) -> Option<(Vec<P::Run>, Tokens)> {
         // The newline-aware syntaxes need each line terminated to match correctly.
         let line = format!("{text}\n");
-        let ops = self.parser.parse_line(&line, set).ok()?;
+        let ops = parse_line(&mut self.parser, self.markdown, &line, set)?;
         let tokens = tokens::parsed(text, &line, P::stack(&self.state).clone(), &ops);
         Some((paint.line(&mut self.state, text, &line, &ops), tokens))
     }
+}
+
+fn is_markdown(syntax: &SyntaxReference) -> bool {
+    syntax.name == "Markdown"
+}
+
+/// The scope changes over `line`, which moves `parser` on past it.
+fn parse_line(
+    parser: &mut ParseState,
+    markdown: bool,
+    line: &str,
+    set: &SyntaxSet,
+) -> Option<Vec<(usize, ScopeStackOp)>> {
+    let Some(cut) = prose_cut(line).filter(|_| markdown) else {
+        return parser.parse_line(line, set).ok();
+    };
+    let mut ops = parser.parse_line(&line[..cut], set).ok()?;
+    let rest = parser.parse_line(&line[cut..], set).ok()?;
+    ops.extend(rest.into_iter().map(|(at, op)| (cut + at, op)));
+    Some(ops)
+}
+
+/// Where to cut a line of Markdown with much `code` in it, to be parsed as two. At
+/// the start of a line the syntax looks for a row of a table, and without a `|` to
+/// find, it tries the code spans in every combination, which can take it 100 ms.
+/// The cut is after the first span, where the rest can't be taken for a table.
+/// `None` for any other line, and for one with a link or emphasis open there.
+fn prose_cut(line: &str) -> Option<usize> {
+    const MANY: usize = 8;
+    if line.matches('`').count() < MANY {
+        return None;
+    }
+    let mut parts = line.split('`');
+    let (before, code) = (parts.next()?, parts.next()?);
+    let plain = !before.contains(['#', '[', '<', '_', '~'])
+        && !before.replace("**", "").contains('*')
+        && before.matches("**").count() % 2 == 0;
+    let cut = before.len() + code.len() + 2;
+    // Every other part is outside the code.
+    let table = line.split('`').step_by(2).any(|text| text.contains('|'));
+    // Nor may the rest look like the start of a list, a quote or the like.
+    let rest = line[cut..].trim_start().chars().next()?;
+    let goes_on = rest.is_alphabetic() || ",.:;()'\"".contains(rest);
+    (plain && !table && !code.is_empty() && goes_on).then_some(cut)
 }
 
 /// Parse `rows` as `parsing` says, each side of the diff on its own. Stops short
@@ -326,6 +372,7 @@ pub fn seeds(
 ) -> Vec<Option<Seed>> {
     let set = &assets().syntaxes;
     let mut parser = ParseState::new(syntax);
+    let markdown = is_markdown(syntax);
     let mut stack = ScopeStack::new();
     let mut parsed = lines.iter();
     let mut at = 0;
@@ -338,7 +385,7 @@ pub fn seeds(
             if text.len() > MAX_LINE_BYTES {
                 continue;
             }
-            let Ok(ops) = parser.parse_line(&format!("{text}\n"), set) else {
+            let Some(ops) = parse_line(&mut parser, markdown, &format!("{text}\n"), set) else {
                 continue;
             };
             for (_, op) in &ops {
@@ -500,6 +547,33 @@ mod tests {
         let hunk = format!("@@ -0,0 +1,{lines} @@\n{}", line.repeat(lines));
         let (_, runs) = highlighted("a.rs", &hunk);
         assert!(runs.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn prose_with_much_code_is_parsed_in_two_and_colored_as_in_one() {
+        let tail = "`b` and `c`, `d` or `e`.\n";
+        for (line, cut) in [
+            (format!("- The `a` is {tail}"), Some(9)),
+            (format!("**Bold** `a`: {tail}"), Some(12)),
+            (format!("# The `a` is {tail}"), None),
+            (format!("*The `a` is* {tail}"), None),
+            (format!("[The `a` is](x) {tail}"), None),
+            (format!("The `a` + {tail}"), None),
+            (format!("`a` | {tail}"), None),
+            ("The `a` is `b`.\n".to_string(), None),
+        ] {
+            assert_eq!(prose_cut(&line), cut, "{line}");
+            let set = &assets().syntaxes;
+            let syntax = set.find_syntax_by_name("Markdown").unwrap();
+            let state = || ParseState::new(syntax);
+            let whole = parse_line(&mut state(), false, &line, set);
+            let scopes = |ops: Option<Vec<(usize, ScopeStackOp)>>| {
+                let mut stack = ScopeStack::new();
+                classes::runs(&mut stack, line.trim_end(), &line, &ops.unwrap())
+            };
+            let parts = parse_line(&mut state(), true, &line, set);
+            assert_eq!(scopes(parts), scopes(whole), "{line}");
+        }
     }
 
     #[test]
