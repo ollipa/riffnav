@@ -521,15 +521,9 @@ pub fn fallback_view(base: Option<&str>) -> Option<(DiffSource, String)> {
     }
 }
 
-/// Load `git`, the view riffnav picked on its own, or [`fallback_view`] if it
-/// renders nothing. Comes back with the command that made the text, re-made rather
-/// than patched, so it names the view that's shown and re-running it repeats it.
-pub fn load_or_fall_back(git: GitDiff) -> Result<(GitDiff, String)> {
-    let text = git.load()?;
-    Ok(fall_back(git, text))
-}
-
-/// `git` and its `text`, or [`fallback_view`] if that's nothing.
+/// `git`, the view riffnav picked on its own, with its `text`, or [`fallback_view`] if
+/// that's nothing. Comes back with the command that made the text, re-made rather than
+/// patched, so it names the view that's shown and re-running it repeats it.
 pub fn fall_back(git: GitDiff, text: String) -> (GitDiff, String) {
     if text.trim().is_empty()
         && let Some((source, found)) = fallback_view(git.base.as_deref())

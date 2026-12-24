@@ -410,6 +410,7 @@ mod tests {
         frame_at(&mut app, 120, 40);
         let kept = top_and_cursor(&app);
         let (start, real) = (Gate::default(), Gate::default());
+        app.cache.forget_looks(); // Or there's no preview.
         app.cache.wait(std::time::Duration::ZERO);
         app.cache.hooks().start = Some(start.clone());
         app.cache.hooks().real = Some(real.clone());

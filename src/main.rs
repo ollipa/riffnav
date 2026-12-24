@@ -37,11 +37,12 @@ mod ui;
 mod watch;
 
 use std::io::{ErrorKind, IsTerminal, Read};
+use std::thread;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 
-use autodiff::{DiffSource, GitDiff};
+use autodiff::{DiffSource, GitDiff, View};
 
 /// Where the diff came from: its text, plus the git command that produced it
 /// (when there is one) so the app can run it again.
@@ -58,17 +59,14 @@ struct Input {
 /// still wins, as it was typed alongside them.
 ///
 /// The returned flag says the view was riffnav's own default, which allows the
-/// empty-diff fallback in [`diff_input`]. The base is resolved for every view so
-/// `d` and the number keys can reach the base-relative ones.
+/// empty-diff fallback in [`diff_input`]. The base is only what was named, for
+/// [`diff_input`] to detect one otherwise.
 fn diff_command(args: cli::DiffArgs, config: &config::Config) -> (GitDiff, bool) {
     let configured = args.args.is_empty().then_some(config.diff_source).flatten();
     let chosen = args.view().or(configured);
     let defaulted = chosen.is_none() && args.args.is_empty();
     let source = chosen.unwrap_or(DiffSource::Unstaged);
-    let base = args
-        .base
-        .or_else(|| config.base_branch.clone())
-        .or_else(autodiff::detect_base);
+    let base = args.base.or_else(|| config.base_branch.clone());
     (
         GitDiff::diff(source, base, cli::git_args(args.args)),
         defaulted,
@@ -77,19 +75,34 @@ fn diff_command(args: cli::DiffArgs, config: &config::Config) -> (GitDiff, bool)
 
 /// Load the diff for `riffnav diff`. A bare `riffnav diff` shows unstaged work,
 /// which is empty on a clean tree even when the branch has commits, so an empty
-/// default steps on to [`autodiff::load_or_fall_back`]'s pick. A view the user named is
+/// default steps on to [`autodiff::fall_back`]'s pick. A view the user named is
 /// left alone, empty or not.
+///
+/// A base is found for every view, so `d` and the number keys can reach the
+/// base-relative ones. Only those have to wait for it.
 fn diff_input(args: cli::DiffArgs, config: &config::Config) -> Result<Input> {
     if let Some((old, new)) = args.renamed_flag() {
         anyhow::bail!("{old} was renamed to {new} in riffnav 1.1");
     }
-    let (git, defaulted) = diff_command(args, config);
+    let (mut git, defaulted) = diff_command(args, config);
+    let needs_base = matches!(git.view, View::Diff(source) if source.needs_base());
+    let text = if git.base.is_some() {
+        git.load()?
+    } else if needs_base {
+        git.base = autodiff::detect_base();
+        git.load()?
+    } else {
+        let (base, text) = thread::scope(|scope| {
+            let base = scope.spawn(autodiff::detect_base);
+            let text = git.load();
+            (base.join().unwrap_or_default(), text)
+        });
+        git.base = base;
+        text?
+    };
     let (git, text) = match defaulted {
-        true => autodiff::load_or_fall_back(git)?,
-        false => {
-            let text = git.load()?;
-            (git, text)
-        }
+        true => autodiff::fall_back(git, text),
+        false => (git, text),
     };
     Ok(Input {
         text,
@@ -130,6 +143,15 @@ fn main() -> Result<()> {
     quiet_on_closed_pipe(run())
 }
 
+fn opens_window(command: &cli::Command) -> bool {
+    matches!(command, cli::Command::Diff(_) | cli::Command::Show { .. })
+}
+
+/// What a lookup on another thread found, waiting for it if need be.
+fn answer<T>(lookup: Option<thread::JoinHandle<Option<T>>>) -> Option<T> {
+    lookup?.join().ok().flatten()
+}
+
 /// `result`, but a write to a pipe its reader has closed counts as done, as it
 /// does for any command-line tool whose output was cut short on purpose.
 fn quiet_on_closed_pipe(result: Result<()>) -> Result<()> {
@@ -155,12 +177,15 @@ fn run() -> Result<()> {
     }
     let config = config::Config::load(cli.config.as_deref())?;
 
-    if matches!(
-        cli.command,
-        None | Some(cli::Command::Diff(_) | cli::Command::Show { .. })
-    ) {
+    if cli.command.as_ref().is_none_or(opens_window) {
         render::warm_up();
     }
+
+    // What else the window asks git, which it has time for while the diff is made.
+    let piped = cli.command.is_none() && !std::io::stdin().is_terminal();
+    let opens = !cli.list && (piped || cli.command.as_ref().is_some_and(opens_window));
+    let forge = opens.then(|| thread::spawn(forge::Forge::detect));
+    let scope = opens.then(|| thread::spawn(state::detect_scope));
 
     let input = match cli.command {
         // `diff`/`show` only source the diff; they still open the TUI below.
@@ -213,10 +238,12 @@ fn run() -> Result<()> {
         app.enable_git_diff(git);
     }
     app.enable_herdr();
-    app.enable_forge();
+    app.enable_forge(answer(forge));
     app.enable_review_sync(config.review_sync_github);
-    app.enable_review(config.review_retention_days);
+    let scope = answer(scope);
+    app.enable_review(scope.clone(), config.review_retention_days);
     app.enable_comments(
+        scope,
         config.show_comments,
         config.comment_retention_days,
         config.author(),
@@ -231,7 +258,6 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use autodiff::View;
 
     /// A reader that stopped reading ends the program quietly; any other error,
     /// even one about writing, is still reported.

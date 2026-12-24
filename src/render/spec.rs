@@ -1,11 +1,12 @@
 //! One render, run on a job: what it's made from and what it hands back.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ratatui::text::{Line, Span, Text};
+use twox_hash::XxHash3_128;
 
 use super::cache::Key;
 use super::copies::CopyIndex;
@@ -22,6 +23,7 @@ use super::{highlight, layout, starts, words};
 use crate::comment::LineMap;
 use crate::comment::store::{Anchor, Comment};
 use crate::diff::{self, FileDiff, Row};
+use crate::theme::DiffTheme;
 
 /// The comments to draw into one file's render. Bundled so the borrow of the
 /// comment store stays separate from the mutable borrow of the cache.
@@ -202,6 +204,36 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     text.unwrap_or("unknown panic").to_string()
 }
 
+/// Colored runs, index-aligned with a file's rows.
+type Runs = Vec<Vec<Run>>;
+
+/// Files to keep the [`Look`] of: the one on screen, the one before it and the next.
+const LOOKS: usize = 3;
+
+/// What the slow passes over a file's rows came to. The width, the layout and the
+/// notes on copies don't come into it, so a render that only differs in those just
+/// has to be laid out.
+struct Look {
+    /// The hash of the file's diff.
+    source: u128,
+    moves: Arc<MoveIndex>,
+    file: usize,
+    changes: Arc<Changes>,
+    /// The syntax color, which is the one part that's of a theme.
+    theme: DiffTheme,
+    runs: Arc<Runs>,
+}
+
+/// The looks of the files rendered last, newest last. Shared by the render threads.
+#[derive(Default)]
+pub(super) struct Looks(Mutex<Vec<Look>>);
+
+impl Looks {
+    fn kept(&self) -> MutexGuard<'_, Vec<Look>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Everything a render needs, owned, so nothing can change underneath it.
 pub(super) struct Spec {
     pub(super) key: Key,
@@ -211,6 +243,7 @@ pub(super) struct Spec {
     pub(super) tab_width: u8,
     pub(super) comments: Comments,
     pub(super) reader: Option<Arc<StartReader>>,
+    pub(super) looks: Arc<Looks>,
     #[cfg(test)]
     pub(super) test: test_support::Hooks,
 }
@@ -234,12 +267,26 @@ impl Spec {
         #[cfg(test)]
         self.test.at_start(self, &ticket.cancelled);
         let rows = diff::rows(&self.diff);
+        let source = XxHash3_128::oneshot(self.diff.raw.as_bytes());
+        let (changes, runs) = self.look(source);
+        if let (Some(changes), Some(runs)) = (&changes, &runs) {
+            #[cfg(test)]
+            self.test.before_final(&ticket.cancelled);
+            let made = self.lay_out(&rows, runs, changes, &ticket.cancelled);
+            if !ticket.stopped() {
+                ticket.send(Outcome::Final(made), None);
+            }
+            return;
+        }
         // A file that won't be colored is as cheap to finish as to preview. One
         // whose old blob may name its language could be either.
         let might_color = highlight::language(&self.diff, &rows).is_some()
             || self.reader.is_some() && starts::reads_language(&self.diff, &rows);
         if might_color {
-            let plain = self.plain(&rows, &ticket.cancelled);
+            let plain = match &changes {
+                Some(changes) => self.uncolored(&rows, changes, &ticket.cancelled),
+                None => self.plain(&rows, &ticket.cancelled),
+            };
             if ticket.stopped() {
                 return;
             }
@@ -255,12 +302,62 @@ impl Spec {
             },
             None => Arc::new(Parsing::of(&self.diff, &rows)),
         };
-        let made = self.colored(&rows, &parsing, &ticket.cancelled);
+        let theme = self.key.theme;
+        let syntax = highlight::highlight(&rows, theme, &parsing, &ticket.cancelled);
+        let changes = changes.unwrap_or_else(|| {
+            let moves = self.moves.file(self.key.file);
+            Arc::new(words::changes(
+                &rows,
+                &syntax.tokens,
+                moves,
+                &ticket.cancelled,
+            ))
+        });
+        let runs = Arc::new(syntax.runs);
+        let made = self.lay_out(&rows, &runs, &changes, &ticket.cancelled);
         if !ticket.stopped() {
+            self.keep_look(source, changes, runs);
             ticket.send(Outcome::Final(made), None);
         }
     }
 
+    /// What's known of how the file looks, as it's now: its changes, and its colors
+    /// if they're in this theme.
+    fn look(&self, source: u128) -> (Option<Arc<Changes>>, Option<Arc<Runs>>) {
+        let mut looks = self.looks.kept();
+        let Some(at) = looks.iter().position(|look| self.is_of(look, source)) else {
+            return (None, None);
+        };
+        looks[at..].rotate_left(1); // It's the newest now.
+        let look = &looks[looks.len() - 1];
+        let runs = (look.theme == self.key.theme).then(|| look.runs.clone());
+        (Some(look.changes.clone()), runs)
+    }
+
+    fn is_of(&self, look: &Look, source: u128) -> bool {
+        look.source == source && look.moves.file(look.file) == self.moves.file(self.key.file)
+    }
+
+    fn keep_look(&self, source: u128, changes: Arc<Changes>, runs: Arc<Runs>) {
+        let look = Look {
+            source,
+            moves: self.moves.clone(),
+            file: self.key.file,
+            changes,
+            theme: self.key.theme,
+            runs,
+        };
+        let mut looks = self.looks.kept();
+        let dropped = match looks.iter().position(|look| look.source == source) {
+            Some(at) => Some(looks.remove(at)),
+            None => (looks.len() >= LOOKS).then(|| looks.remove(0)),
+        };
+        looks.push(look);
+        drop(looks); // It can be big to free, which nothing should wait for.
+        drop(dropped);
+    }
+
+    #[cfg(test)]
     pub(super) fn colored(&self, rows: &[Row], parsing: &Parsing, cancelled: &AtomicBool) -> Made {
         let theme = self.key.theme;
         let syntax = highlight::highlight(rows, theme, parsing, cancelled);
@@ -278,7 +375,11 @@ impl Spec {
         let moves = self.moves.file(self.key.file);
         let tokens = vec![Tokens::default(); rows.len()];
         let changes = words::changes(rows, &tokens, moves, cancelled);
-        self.lay_out(rows, &vec![Vec::new(); rows.len()], &changes, cancelled)
+        self.uncolored(rows, &changes, cancelled)
+    }
+
+    fn uncolored(&self, rows: &[Row], changes: &Changes, cancelled: &AtomicBool) -> Made {
+        self.lay_out(rows, &vec![Vec::new(); rows.len()], changes, cancelled)
     }
 
     fn lay_out(

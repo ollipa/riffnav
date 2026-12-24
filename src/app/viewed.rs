@@ -7,6 +7,7 @@ use crate::comment::content::BlobReader;
 use crate::forge::ReviewSync;
 use crate::review::ReviewStore;
 use crate::since::Seen;
+use crate::state::Scope;
 use crate::tree::RowKind;
 use crate::watch::StoreWatch;
 
@@ -35,9 +36,10 @@ impl App {
 
     /// Load persistent "viewed" review state for the current repo+branch (and
     /// garbage-collect stale state). A no-op outside a git repo, where the store
-    /// stays session-only. Call after `files` are in place.
-    pub fn enable_review(&mut self, retention_days: u64) {
-        self.review = ReviewStore::load(retention_days);
+    /// stays session-only. Call after `files` are in place. `scope` is what
+    /// [`crate::state::detect_scope`] found.
+    pub fn enable_review(&mut self, scope: Option<Scope>, retention_days: u64) {
+        self.review = ReviewStore::load_in(scope, retention_days);
         // Carry over marks made before the hash stopped counting context. The
         // diff is at git's default context here, as it was when they were made.
         let legacy = crate::parallel::map(&self.files, |f| crate::review::legacy_file_hash(&f.raw));

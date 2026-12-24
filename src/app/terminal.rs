@@ -35,7 +35,11 @@ pub(super) fn disable_mouse() {
 pub(super) fn enable_enhanced_keys() {
     use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 
-    if !crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+    // Coming back from an editor may have done it already. Twice would take turning it
+    // off twice, and leave the shell with it.
+    if ENHANCED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+        || !crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+    {
         return;
     }
     let pushed = crossterm::execute!(

@@ -99,7 +99,12 @@ impl ReviewStore {
     /// files first. Falls back to a session-only store when not in a repo or the
     /// state directory can't be located.
     pub fn load(retention_days: u64) -> Self {
-        let store = Self::open(retention_days);
+        Self::load_in(state::detect_scope(), retention_days)
+    }
+
+    /// [`Self::load`] for a `scope` already looked up.
+    pub fn load_in(scope: Option<Scope>, retention_days: u64) -> Self {
+        let store = Self::open_in(scope, retention_days);
         if let Some(path) = &store.path {
             // Reap branch files we haven't touched in `retention`, but never the one
             // we're about to use — opening a branch counts as keeping it alive.
@@ -108,12 +113,7 @@ impl ReviewStore {
         store
     }
 
-    /// [`Self::load`] without the sweep, for a command that only looks.
-    pub fn open(retention_days: u64) -> Self {
-        Self::open_in(state::detect_scope(), retention_days)
-    }
-
-    /// [`Self::open`] for a scope already known.
+    /// [`Self::load_in`] without the sweep, for a command that only looks.
     pub fn open_in(scope: Option<Scope>, retention_days: u64) -> Self {
         let (Some((repo, branch)), Some(root)) = (scope, state::dir("viewed")) else {
             return Self::disabled();

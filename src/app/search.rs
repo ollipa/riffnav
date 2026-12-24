@@ -143,9 +143,14 @@ impl App {
         })
     }
 
+    /// Whether the diff has yet to be looked through to its end.
+    pub(super) fn scanning(&self) -> bool {
+        self.find.search.as_ref().is_some_and(|s| !s.done())
+    }
+
     /// How soon the event loop has to come back to carry on with the search.
     pub(super) fn search_wait(&self) -> Option<Duration> {
-        if self.find.search.as_ref().is_some_and(|s| !s.done()) {
+        if self.scanning() {
             return Some(Duration::ZERO);
         }
         self.find.seek?;
@@ -363,20 +368,27 @@ impl App {
     /// Carry the search on, once per pass of the event loop: scan some more, and
     /// follow the first match if it has come into sight.
     pub(super) fn advance_search(&mut self) {
-        let Some(search) = self.find.search.as_mut() else {
+        if self.find.search.is_none() {
             return;
-        };
-        if !search.done() {
-            let resuming = search.resuming();
-            search.scan(&self.files, SCAN_SLICE);
-            if resuming && !search.resuming() {
-                self.find.token = None; // It found its match, and that needs a place.
-            }
         }
+        self.scan_on(SCAN_SLICE);
         self.seek_match();
         if self.find.prompt.is_none() {
             self.settle_search();
         }
+    }
+
+    /// Scan for up to a slice of `budget`. Whether there was anything left to scan.
+    pub(super) fn scan_on(&mut self, budget: Duration) -> bool {
+        let Some(search) = self.find.search.as_mut().filter(|search| !search.done()) else {
+            return false;
+        };
+        let resuming = search.resuming();
+        search.scan(&self.files, budget.min(SCAN_SLICE));
+        if resuming && !search.resuming() {
+            self.find.token = None; // It found its match, and that needs a place.
+        }
+        true
     }
 
     /// Go to the first match at or after where the search started, once the scan

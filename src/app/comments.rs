@@ -8,6 +8,7 @@ use crate::comment::reanchor::Current;
 use crate::diff::FileDiff;
 use crate::render::CommentLayer;
 use crate::session::Session;
+use crate::state::Scope;
 use crate::watch::StoreWatch;
 
 impl App {
@@ -25,13 +26,19 @@ impl App {
     /// Load inline comments for the current repo+branch and start watching the
     /// file for notes written elsewhere. Outside a git repo the store stays
     /// session-only and there's nothing to watch, but the keys still work.
-    pub fn enable_comments(&mut self, show: bool, retention_days: u64, author: String) {
+    pub fn enable_comments(
+        &mut self,
+        scope: Option<Scope>,
+        show: bool,
+        retention_days: u64,
+        author: String,
+    ) {
         self.comments_on = show;
         if !show {
             return;
         }
         self.comment_author = author;
-        self.comments = CommentStore::load(retention_days);
+        self.comments = CommentStore::load_in(scope, retention_days);
         self.comment_watch = self.comments.path().and_then(StoreWatch::new);
         self.publish_session();
         self.follow_code(true);

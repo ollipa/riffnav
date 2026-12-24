@@ -294,10 +294,8 @@ mod tests {
             "a second holder must wait"
         );
         drop(held);
-        assert!(
-            second.try_lock().is_ok(),
-            "and gets it once the first is done"
-        );
+        // Waits, as a program another test is just starting holds it for a moment.
+        assert!(lock(&dir).is_some(), "and gets it once the first is done");
     }
 
     /// A holder that never lets go (stopped mid-write) mustn't freeze the next

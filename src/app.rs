@@ -115,6 +115,17 @@ impl Direction {
     }
 }
 
+/// What ended a wait for something to happen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Woke {
+    /// Something to draw: a key, news from a store, or time for more work.
+    Acted,
+    /// A render finished.
+    Landed,
+    /// Nothing that shows.
+    Nothing,
+}
+
 pub struct App {
     pub files: Vec<FileDiff>,
     pub rows: Vec<Row>,
@@ -351,8 +362,8 @@ impl App {
     }
 
     /// Enables the `W` key when a supported forge (GitHub via `gh`) is available.
-    pub fn enable_forge(&mut self) {
-        self.forge = Forge::detect();
+    pub fn enable_forge(&mut self, forge: Option<Forge>) {
+        self.forge = forge;
     }
 
     pub fn has_forge(&self) -> bool {
@@ -448,22 +459,36 @@ impl App {
             terminal.draw(|frame| crate::ui::draw(frame, self, diff_width))?;
             let last_draw = Instant::now();
             self.start_copies();
-            // Only now, as the answer can be slow to come and the first frame does
-            // without it. A key pressed meanwhile is kept for the event loop.
-            if std::mem::take(&mut first) {
+            // Only once the file is up in color, as the answer can be slow to come and
+            // nothing is drawn meanwhile. A key pressed then is kept for the event loop.
+            if first && !self.cache.busy() {
+                first = false;
                 enable_enhanced_keys();
             }
 
             // Waking up only to look at the stores is no reason to draw again.
-            while !self.wait_for_event()? {}
+            let woke = loop {
+                match self.wait_for_event()? {
+                    Woke::Nothing => {}
+                    woke => break woke,
+                }
+            };
             // Apply buffered input until the frame budget (`FRAME_MIN`) elapses or
-            // input goes quiet, then redraw once. Quitting/editor break out at once.
-            while !self.quit && self.pending_editor.is_none() {
+            // input goes quiet, then redraw once. Quitting/editor break out at once. A
+            // render that landed is what's been waited for, and is drawn right away.
+            while woke != Woke::Landed && !self.quit && self.pending_editor.is_none() {
                 let remaining = FRAME_MIN.saturating_sub(last_draw.elapsed());
-                if remaining.is_zero() || !poll_event(remaining)? {
+                if remaining.is_zero() {
                     break;
                 }
-                self.handle_event()?;
+                // A search has better things to do than wait for the next frame.
+                let scanned = self.scan_on(remaining);
+                let wait = if scanned { Duration::ZERO } else { remaining };
+                if poll_event(wait)? {
+                    self.handle_event()?;
+                } else if !self.scanning() {
+                    break;
+                }
             }
 
             // Suspending the TUI to run an editor needs the owned terminal.
@@ -646,10 +671,10 @@ impl App {
 
     /// Blocks for the next event, bounded by [`App::idle_timeout`]. While a render
     /// is running it also looks for that between keys, and returns when one lands.
-    /// Returns whether there may be something new to draw.
-    fn wait_for_event(&mut self) -> Result<bool> {
+    /// Returns what there may be to draw.
+    fn wait_for_event(&mut self) -> Result<Woke> {
         let only_watching = self.only_watching();
-        let mut acted = true;
+        let mut woke = Woke::Acted;
         let deadline = self.idle_timeout().map(|timeout| Instant::now() + timeout);
         loop {
             let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -664,10 +689,11 @@ impl App {
                 break;
             }
             if self.cache.collect() {
+                woke = Woke::Landed;
                 break;
             }
             if left.is_some_and(|left| left <= slice) {
-                acted = false;
+                woke = Woke::Nothing;
                 break;
             }
         }
@@ -675,7 +701,10 @@ impl App {
         self.drain_review_sync();
         let news = self.poll_comments() | self.poll_review();
         self.drain_delivery();
-        Ok(acted || news || !only_watching)
+        Ok(match woke {
+            Woke::Nothing if news || !only_watching => Woke::Acted,
+            woke => woke,
+        })
     }
 
     /// Whether the stores are all that [`App::idle_timeout`] has the wait wake up for.

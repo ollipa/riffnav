@@ -19,7 +19,9 @@ use super::moves::MoveIndex;
 use super::rendered::Rendered;
 #[cfg(test)]
 use super::rendered::splice_and_measure;
-use super::spec::{Base, CommentLayer, Done, Made, Origin, Outcome, Spec, Ticket, splice_again};
+use super::spec::{
+    Base, CommentLayer, Done, Looks, Made, Origin, Outcome, Spec, Ticket, splice_again,
+};
 use super::starts::StartReader;
 #[cfg(test)]
 use super::test_support::{self, Hooks};
@@ -193,6 +195,8 @@ pub struct RenderCache {
     /// Set when riffnav ran git itself, so there's a file behind the diff to read.
     /// Outlives [`Self::clear`]: a new width has the same hunks.
     starts: Option<Arc<StartReader>>,
+    /// Outlives [`Self::clear`] too, which is the point of it.
+    looks: Arc<Looks>,
     jobs: Jobs,
     running: Vec<Running>,
     next_id: u64,
@@ -239,6 +243,7 @@ impl RenderCache {
             replaced: None,
             repo: None,
             starts: None,
+            looks: Arc::default(),
             jobs: Jobs::default(),
             running: Vec::new(),
             next_id: 0,
@@ -646,6 +651,7 @@ impl RenderCache {
             tab_width: self.tab_width,
             comments: request.comments.owned(),
             reader: self.starts.clone(),
+            looks: self.looks.clone(),
             #[cfg(test)]
             test: self.test.clone(),
         };
@@ -829,6 +835,11 @@ impl RenderCache {
                 self.land(done);
             }
         }
+    }
+
+    /// Have the next render start from nothing, as a changed file's would.
+    pub fn forget_looks(&mut self) {
+        self.looks = Arc::default();
     }
 
     fn read_starts_in(&mut self, repo: &std::path::Path) {
@@ -1321,6 +1332,7 @@ mod tests {
                         tab_width: 4,
                         comments: layer.comments.owned(),
                         reader: None,
+                        looks: Arc::default(),
                         test: Default::default(),
                     };
                     let rows = diff::rows(&diff);
@@ -1330,6 +1342,36 @@ mod tests {
                         .rendered;
                     let what = format!("{} at {width}, sbs {side_by_side}", diff.raw);
                     assert_same_shape(&plain, &real, &what);
+                }
+            }
+        }
+    }
+
+    /// Only the colors of a file already seen are kept, so a new width, layout or
+    /// theme has to come out as it would have from nothing.
+    #[test]
+    fn a_kept_look_makes_the_same_render() {
+        let diff = file("a.rs");
+        let render = |cache: &mut RenderCache, key: Key| {
+            let layer = CommentLayer::none();
+            cache.ensure(&Request {
+                file: 0,
+                diff: &diff,
+                width: key.width,
+                side_by_side: key.side_by_side,
+                theme: key.theme,
+                comments: layer,
+            });
+            cache.get(key).unwrap().text.clone()
+        };
+        let mut kept = RenderCache::new(4, false, false);
+        for theme in [GitHubDark, DiffTheme::GitHubLight] {
+            for side_by_side in [false, true] {
+                for width in [WIDTH, 30] {
+                    let key = key(0, width, side_by_side, theme);
+                    let mut fresh = RenderCache::new(4, false, false);
+                    kept.clear();
+                    assert_eq!(render(&mut kept, key), render(&mut fresh, key));
                 }
             }
         }

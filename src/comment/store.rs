@@ -175,8 +175,13 @@ impl CommentStore {
     /// Load the comments for the current repo+branch, sweeping stale branch files
     /// first. Falls back to a session-only store outside a repo.
     pub fn load(retention_days: u64) -> Self {
+        Self::load_in(state::detect_scope(), retention_days)
+    }
+
+    /// [`Self::load`] for a `scope` already looked up.
+    pub fn load_in(scope: Option<Scope>, retention_days: u64) -> Self {
         let retention = retention_days.saturating_mul(DAY_SECS);
-        let store = Self::open();
+        let store = Self::open_in(scope);
         // Reap branch files untouched for `retention`, but never the one we're
         // about to use — opening a branch counts as keeping it alive. Under the
         // lock, so a file another process is rewriting isn't deleted under it.
@@ -190,12 +195,7 @@ impl CommentStore {
         store
     }
 
-    /// [`Self::load`] without the sweep, for a command that only looks.
-    pub fn open() -> Self {
-        Self::open_in(state::detect_scope())
-    }
-
-    /// [`Self::open`] for a scope already known.
+    /// [`Self::load_in`] without the sweep, for a command that only looks.
     pub fn open_in(scope: Option<Scope>) -> Self {
         let (Some((repo, branch)), Some(root)) = (scope, state::dir("comments")) else {
             return Self::disabled();
