@@ -516,6 +516,19 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
             attempt(&self.hc, "t2", &self.notice.mailbox, None).unwrap()
         }
 
+        /// [`Self::attempt`], once no one else seems to be sending (see
+        /// [`Mailbox::claim_when_free`]).
+        fn attempt_when_free(&self) -> Attempt {
+            loop {
+                match self.attempt() {
+                    Attempt::Waiting(why) if why == SENDING => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    went => return went,
+                }
+            }
+        }
+
         /// Run a delivery to the end, letting `step` change the world after each
         /// report. Returns every report.
         fn run(&self, mut step: impl FnMut(&Self, usize)) -> Vec<Progress> {
@@ -609,11 +622,14 @@ exit "$(cat code 2>/dev/null || echo 0)""#,
         fake.set("code", "9");
         assert_eq!(fake.attempt(), Attempt::Waiting("blocked".into()));
         fake.set("code", "0");
-        let held = fake.notice.mailbox.claim(None).unwrap();
+        let held = fake.notice.mailbox.claim_when_free(None);
         assert_eq!(fake.attempt(), Attempt::Waiting(SENDING.into()));
         drop(held);
-        assert_eq!(fake.attempt(), Attempt::Sent(fake.notice.ids.clone()));
-        assert_eq!(fake.attempt(), Attempt::Nothing);
+        assert_eq!(
+            fake.attempt_when_free(),
+            Attempt::Sent(fake.notice.ids.clone())
+        );
+        assert_eq!(fake.attempt_when_free(), Attempt::Nothing);
         assert_eq!(fake.sent().lines().count(), 2, "one refused and one taken");
     }
 

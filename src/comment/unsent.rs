@@ -143,6 +143,20 @@ impl Mailbox {
     }
 }
 
+#[cfg(test)]
+impl Mailbox {
+    /// [`Self::claim`], once the lock is free. Tests start programs in parallel, and
+    /// each holds a copy of every open lock for the moment before it runs.
+    pub fn claim_when_free(&self, only: Option<&[String]>) -> Claim {
+        loop {
+            match self.claim(only).unwrap() {
+                Claim::Busy => std::thread::sleep(std::time::Duration::from_millis(1)),
+                claim => return claim,
+            }
+        }
+    }
+}
+
 impl Letter {
     pub fn ids(&self) -> Vec<String> {
         self.unsent.iter().map(|u| u.id.clone()).collect()
@@ -236,10 +250,10 @@ mod tests {
     }
 
     fn ready(mailbox: &Mailbox) -> Letter {
-        match mailbox.claim(None).unwrap() {
+        match mailbox.claim_when_free(None) {
             Claim::Ready(letter) => letter,
             Claim::Nothing => panic!("nothing to send"),
-            Claim::Busy => panic!("busy"),
+            Claim::Busy => unreachable!("waited out"),
         }
     }
 
@@ -252,7 +266,7 @@ mod tests {
         assert_eq!(letter.ids(), [id]);
         assert!(matches!(mailbox.claim(None).unwrap(), Claim::Busy));
         letter.sent().unwrap();
-        assert!(matches!(mailbox.claim(None).unwrap(), Claim::Nothing));
+        assert!(matches!(mailbox.claim_when_free(None), Claim::Nothing));
         store.reload();
         assert!(store.unsent().is_empty());
     }

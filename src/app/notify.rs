@@ -289,7 +289,7 @@ mod tests {
 
     /// Have the notice for `ids` go, as the thread sending it does.
     fn send(app: &App, ids: &[String]) {
-        match app.comments.mailbox().unwrap().claim(Some(ids)).unwrap() {
+        match app.comments.mailbox().unwrap().claim_when_free(Some(ids)) {
             Claim::Ready(letter) => letter.sent().unwrap(),
             _ => panic!("nothing to send"),
         }
