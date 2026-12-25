@@ -23,8 +23,12 @@ pub const DAY_SECS: u64 = 86_400;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `$XDG_STATE_HOME/riffnav/<kind>`, falling back to
-/// `$HOME/.local/state/riffnav/<kind>`. `None` when neither variable is set.
+/// `$HOME/.local/state/riffnav/<kind>`. `None` when neither variable is set,
+/// and in unit tests, which mustn't touch the developer's own state.
 pub fn dir(kind: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
